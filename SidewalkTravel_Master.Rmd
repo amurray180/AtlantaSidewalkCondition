@@ -1,0 +1,318 @@
+---
+title: "SidewalkTravel — Master (Baseline, Scenario 2 & Scenario 3)"
+author: "Aidan Murray"
+date: "2026-12-03"
+output: html_document
+---
+
+# USE TRAVEL SURVEYS IN THE FUTURE? WHAT TRIPS CAN BE SWAPPED FROM DRIVING TO BIKING/WALKING
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(units)
+library(sf)
+library(leaflet)
+library(tidycensus)
+library(leafsync)
+library(sfnetworks)
+library(tidygraph)
+library(igraph)
+library(ggplot2)
+library(patchwork)
+library(ragg)
+library(scales)
+library(htmlwidgets)
+```
+
+```{r load-data-and-census}
+# 1. Load Master Network, Park Entrances & Atlanta Boundary
+final_net        <- readRDS("outputs/atlanta_integrated_network_true_ped.rds")
+#park_points      <- readRDS("data/atlanta_park_entrances_clean_v1.rds")
+park_points      <- readRDS("outputs/park_entrances_network_wgs84.rds")
+atlanta_boundary <- readRDS("data/atlanta_boundary_26916.rds")
+origins     <- readRDS("data/tract_origins_v1.rds")
+#origins     <- readRDS("data/block_origins_v1.rds")
+
+# Normalize imputation flag column name if an older build used `is_imputed`
+edge_cols <- names(final_net |> activate("edges") |> st_as_sf())
+if (!"swci_imputed" %in% edge_cols && "is_imputed" %in% edge_cols) {
+  final_net <- final_net |>
+    activate("edges") |>
+    rename(swci_imputed = is_imputed)
+}
+
+# 2. Load 2024 ACS 5-Year Census Tracts
+census_tracts <- tidycensus::get_acs(
+  geography = "tract",
+  state = "GA",
+  county = c("Clayton", "DeKalb", "Fulton"),
+  variables = c(
+    hhinc = "B19013_001",
+    white_pop = "DP05_0037",
+    total_pop = "DP05_0001"
+  ),
+  year = 2024,
+  survey = "acs5",
+  geometry = TRUE,
+  output = "wide"
+)
+
+# 3. Standardize Projection to EPSG:26916 (Planar Meters)
+final_net        <- final_net |> st_transform(26916)
+atlanta_boundary <- atlanta_boundary |> st_as_sf() |> st_transform(26916)
+park_points      <- park_points |> st_as_sf() |> st_transform(26916)
+census_tracts    <- census_tracts |> st_as_sf() |> st_transform(26916)
+
+# Standardize park name & identifier columns (matching SidewalkTravel.Rmd)
+if ("NAME" %in% names(park_points) && !"PARK_NAME" %in% names(park_points)) {
+  park_points <- park_points |> rename(PARK_NAME = NAME)
+}
+
+if (!"park_id" %in% names(park_points)) {
+  park_points <- park_points |> mutate(park_id = paste0("Park_", row_number()))
+}
+
+# 4. Clean Census Tracts & Filter Origins to Atlanta Boundary
+census_tracts <- census_tracts[atlanta_boundary, ] |>
+  select(-ends_with("M")) |>
+  rename(
+    hhinc = hhincE,
+    white_pop = white_popE,
+    total_pop = total_popE
+  ) |>
+  mutate(pct_minority = 1 - (white_pop / total_pop))
+
+# origins <- census_tracts |>
+#   st_centroid() |>
+#   st_filter(atlanta_boundary)
+
+census_tracts <- census_tracts |>
+  filter(GEOID %in% origins$GEOID)
+
+cat(
+  "Atlanta tract origins:", nrow(origins),
+  "| Park entrances:", nrow(park_points), "\n"
+)
+```
+
+```{r define-three-scenario-networks}
+# ==========================================
+# 1. DEFINE ALL 3 NETWORKS BY EDGE FILTER ONLY
+# ==========================================
+
+# Scenario 1 (Baseline): Full integrated pedestrian network
+net_s1 <- final_net
+
+# Scenario 2: Drop "No Sidewalk" edges everywhere EXCEPT residential streets
+net_s2 <- net_s1 |>
+  activate("edges") |>
+  filter(
+    is.na(SWCIRatingString) |
+    SWCIRatingString != "No Sidewalk" |
+    highway %in% c("residential", "unclassified")
+  )
+
+# Scenario 3: From S2, also drop observed Poor / Very Poor / No Sidewalk sidewalks
+net_s3 <- net_s2 |>
+  activate("edges") |>
+  filter(
+    !(
+      type == "sidewalk" &
+      swci_imputed == FALSE &
+      SWCIRatingString %in% c("Very Poor", "Poor")
+    )
+  )
+
+# Edge count summary across all 3 scenarios
+n_s1 <- igraph::ecount(net_s1)
+n_s2 <- igraph::ecount(net_s2)
+n_s3 <- igraph::ecount(net_s3)
+
+data.frame(
+  scenario = c("S1_Baseline", "S2_No_Sidewalk_Non_Res", "S3_Poor_Sidewalk_Condition"),
+  edges_remaining = c(n_s1, n_s2, n_s3),
+  dropped_from_baseline = c(0, n_s1 - n_s2, n_s1 - n_s3),
+  pct_remaining = round(c(n_s1, n_s2, n_s3) / n_s1 * 100, 1)
+)
+
+# Save filtered networks for reference
+dir.create("outputs", showWarnings = FALSE)
+saveRDS(net_s2, "outputs/atlanta_integrated_network_scenario2.rds")
+saveRDS(net_s3, "outputs/atlanta_integrated_network_scenario3.rds")
+```
+
+
+```{r routing-functions-and-run-all-scenarios}
+# ==========================================
+# 3. IDENTICAL ROUTING ENGINE FOR ALL 3 SCENARIOS
+# ==========================================
+calculate_park_walk <- function(
+    origin_point,
+    sidewalk_network,
+    routable_nodes,
+    edge_times,
+    component_id,
+    park_points,
+    park_nodes,
+    n_candidates = 5,
+    max_snap_dist_m = 1000) {
+  
+  # Find the nearest routable sidewalk node
+  nearest_routable_idx <- st_nearest_feature(origin_point, routable_nodes)
+  nearest_node_sf <- routable_nodes[nearest_routable_idx, ]
+  origin_node <- nearest_node_sf$node_id
+  
+  # Flag if tract centroid is > max_snap_dist_m from ANY connected sidewalk
+  snap_dist <- as.numeric(st_distance(origin_point, nearest_node_sf))
+  if (snap_dist > max_snap_dist_m) {
+    stop(paste0("Nearest connected sidewalk is too far (", round(snap_dist), "m)."))
+  }
+  
+  # Filter to parks in the same connected network component
+  reachable_mask <- component_id[park_nodes] == component_id[origin_node]
+  if (!any(reachable_mask)) {
+    stop("No reachable parks in this component.")
+  }
+  
+  reachable_parks <- park_points[reachable_mask, ]
+  reachable_park_nodes <- park_nodes[reachable_mask]
+  
+  # Narrow down to the closest n_candidates reachable parks by straight-line distance
+  euclid_dists <- as.numeric(st_distance(origin_point, reachable_parks))
+  candidate_idx <- head(order(euclid_dists), min(n_candidates, length(euclid_dists)))
+  
+  candidate_parks <- reachable_parks[candidate_idx, ]
+  candidate_nodes <- reachable_park_nodes[candidate_idx]
+  
+  # Calculate shortest network paths using walking time weights
+  origin_paths <- st_network_paths(
+    sidewalk_network,
+    from = origin_node,
+    to = candidate_nodes,
+    weights = edge_times,
+    type = "shortest",
+    use_names = FALSE
+  )
+  
+  walk_times_all <- map_dbl(seq_len(nrow(origin_paths)), function(i) {
+    path_edges <- origin_paths$edge_paths[[i]]
+    if (length(path_edges) == 0 && candidate_nodes[i] != origin_node) return(Inf)
+    sum(edge_times[path_edges], na.rm = TRUE)
+  })
+  
+  if (!any(is.finite(walk_times_all)) || length(which.min(walk_times_all)) == 0) {
+    stop("No finite walking path found to candidate parks.")
+  }
+  
+  fastest_idx <- which.min(walk_times_all)
+  
+  result_trip <- data.frame(
+    GEOID = as.character(origin_point$GEOID),
+    selected_park = as.character(candidate_parks$park_id[fastest_idx]),
+    walk_time_min = as.numeric(walk_times_all[fastest_idx])
+  ) |>
+    distinct(GEOID, .keep_all = TRUE)
+  
+  return(result_trip)
+}
+
+# Wrapper guaranteeing identical weights, dynamic park snapping, and routing across scenarios
+run_scenario <- function(net, scenario_label, origins, park_points,
+                         n_candidates = 5, max_snap_dist_m = 800) {
+  
+  net <- net |>
+    activate("edges") |>
+    mutate(
+      edge_len_m = as.numeric(edge_length()),
+      walking_time_min_typical = (edge_len_m / 1000) / 4.8 * 60
+    )
+  
+  net_nodes    <- net |> st_as_sf("nodes") |> mutate(node_id = row_number())
+  edge_times   <- net |> activate("edges") |> pull(walking_time_min_typical)
+  component_id <- igraph::components(net, mode = "weak")$membership
+  
+  park_nodes       <- st_nearest_feature(park_points, net_nodes)
+  valid_components <- unique(component_id[park_nodes])
+  routable_nodes   <- net_nodes |> filter(component_id[node_id] %in% valid_components)
+  
+  results <- map_dfr(seq_len(nrow(origins)), function(i) {
+    tryCatch(
+      calculate_park_walk(
+        origin_point     = origins[i, ],
+        sidewalk_network = net,
+        routable_nodes   = routable_nodes,
+        edge_times       = edge_times,
+        component_id     = component_id,
+        park_points      = park_points,
+        park_nodes       = park_nodes,
+        n_candidates     = n_candidates,
+        max_snap_dist_m  = max_snap_dist_m
+      ),
+      error = function(e) {
+        data.frame(
+          GEOID = as.character(origins$GEOID[i]),
+          selected_park = NA_character_,
+          walk_time_min = NA_real_
+        )
+      }
+    )
+  }) |>
+    mutate(scenario = scenario_label)
+  
+  list(
+    results        = results,
+    net            = net,
+    network_nodes  = net_nodes,
+    edge_times     = edge_times,
+    routable_nodes = routable_nodes
+  )
+}
+
+# Run all 3 scenarios identically
+out_s1 <- run_scenario(net_s1, "S1_Baseline", origins, park_points)
+out_s2 <- run_scenario(net_s2, "S2_No_Sidewalk_Non_Res", origins, park_points)
+out_s3 <- run_scenario(net_s3, "S3_Poor_Sidewalk_Condition", origins, park_points)
+
+all_scenarios <- bind_rows(out_s1$results, out_s2$results, out_s3$results) |>
+  mutate(
+    scenario = factor(
+      scenario,
+      levels = c("S1_Baseline", "S2_No_Sidewalk_Non_Res", "S3_Poor_Sidewalk_Condition")
+    )
+  )
+
+# Summary table across all 3 scenarios
+all_scenarios |>
+  group_by(scenario) |>
+  summarise(
+    total_tracts = n(),
+    unreachable  = sum(is.na(walk_time_min)),
+    min_min      = round(min(walk_time_min, na.rm = TRUE), 2),
+    median_min   = round(median(walk_time_min, na.rm = TRUE), 2),
+    mean_min     = round(mean(walk_time_min, na.rm = TRUE), 2),
+    max_min      = round(max(walk_time_min, na.rm = TRUE), 2),
+    .groups = "drop"
+  )
+
+# Wide tract-level comparison (S2 - S1, S3 - S2, S3 - S1)
+scenario_comparison <- all_scenarios |>
+  select(GEOID, scenario, walk_time_min) |>
+  pivot_wider(names_from = scenario, values_from = walk_time_min) |>
+  mutate(
+    diff_s2_vs_s1 = S2_No_Sidewalk_Non_Res - S1_Baseline,
+    diff_s3_vs_s2 = S3_Poor_Sidewalk_Condition - S2_No_Sidewalk_Non_Res,
+    diff_s3_vs_s1 = S3_Poor_Sidewalk_Condition - S1_Baseline
+  )
+
+# Export CSVs
+write.csv(all_scenarios, "outputs/all_scenarios_travel_time.csv", row.names = FALSE)
+write.csv(scenario_comparison, "outputs/scenario_comparison_wide.csv", row.names = FALSE)
+```
+
+
+
+
+
+

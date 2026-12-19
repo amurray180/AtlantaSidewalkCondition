@@ -1,0 +1,402 @@
+---
+title: "Atlanta Curb-Level Park Access — 20-Point Tract Sampling & S1–S3 Routing"
+author: "Aidan Murray"
+date: "2026-12-07"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(tidycensus)
+library(tigris)
+library(sf)
+library(sfnetworks)
+library(tidygraph)
+library(igraph)
+library(osmdata)
+
+options(tigris_use_cache = TRUE)
+census_api_key(Sys.getenv("CENSUS_API_KEY"))
+
+dir.create("outputs", showWarnings = FALSE)
+dir.create("data",    showWarnings = FALSE)
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+local_crs      <- 26916        # NAD83 / UTM Zone 16N (planar meters)
+counties       <- c("Fulton", "DeKalb", "Clayton")
+n_samp         <- 20           # Residential building origins sampled per tract
+walk_speed_mps <- 1.2          # Pedestrian walking speed (m/s; ~4.32 km/h)
+set.seed(42)
+
+# File paths (update if your local filenames differ)
+net_path       <- "outputs/atlanta_integrated_network_true_ped.rds"
+boundary_path  <- "data/atlanta_boundary_26916.rds"
+bldg_paths     <- c(
+  "data/georgia-261130-free.shp/gis_osm_buildings_a_free_1.shp",
+  "geofabrik_ga/gis_osm_buildings_a_free_1.shp"
+)
+parks_path     <- "data/atlanta_parks_26916.rds"  # Falls back to OSM parks if absent park_points      <-  readRDS("outputs/park_entrances_network_wgs84.rds") |> st_as_sf() |> st_transform(26916)
+
+```
+
+# 1. City Boundary & Corrected 2024 ACS Tract Demographics
+
+Uses the corrected `B18101` female indices (`22, 25, 28, 31, 34, 37` for female totals and `23, 26, 29, 32, 35, 38` for female with a disability) so citywide disability rates align with Atlanta's ~10–12% benchmark.
+
+```{r acs-tracts}
+# Load team boundary or pull from tigris
+if (file.exists(boundary_path)) {
+  atl_boundary <- readRDS(boundary_path) |> st_transform(local_crs)
+} else {
+  atl_boundary <- places(state = "GA", year = 2024) |>
+    filter(NAME == "Atlanta") |>
+    st_transform(local_crs)
+}
+
+age_groups <- c("u5", "5_17", "18_34", "35_64", "65_74", "75p")
+
+# Corrected ACS B18101 lookup (Male: 3..19; Female: 22..38)
+acs_lookup <- tibble(
+  variable  = sprintf("B18101_%03d",
+                      c(3,  6,  9, 12, 15, 18,   4,  7, 10, 13, 16, 19,   # Male
+                        22, 25, 28, 31, 34, 37,  23, 26, 29, 32, 35, 38)), # Female (+1 fixed)
+  sex       = rep(c("M", "F"), each = 12),
+  type      = rep(rep(c("total", "dis"), each = 6), 2),
+  age_group = rep(age_groups, 4)
+)
+
+dis_acs_raw <- get_acs(
+  geography = "tract",
+  state     = "GA",
+  county    = counties,
+  variables = acs_lookup$variable,
+  year      = 2024,
+  survey    = "acs5"
+) |>
+  left_join(acs_lookup, by = "variable") |>
+  select(GEOID, sex, age_group, type, estimate) |>
+  pivot_wider(names_from = type, values_from = estimate)
+
+# Sanity check: male vs. female disability rates should both be ~10-13%
+dis_acs_raw |>
+  group_by(sex) |>
+  summarise(
+    acs_total    = sum(total, na.rm = TRUE),
+    acs_disabled = sum(dis,   na.rm = TRUE),
+    pct_disabled = round(100 * acs_disabled / acs_total, 2),
+    .groups      = "drop"
+  ) |>
+  knitr::kable(caption = "Sanity Check: ACS B18101 Disability Rate by Sex")
+
+tract_demo <- dis_acs_raw |>
+  mutate(senior = age_group %in% c("65_74", "75p")) |>
+  group_by(GEOID) |>
+  summarise(
+    total_pop    = sum(total, na.rm = TRUE),
+    pop65        = sum(total[senior], na.rm = TRUE),
+    dis_total    = sum(dis, na.rm = TRUE),
+    dis_under65  = sum(dis[!senior], na.rm = TRUE),
+    .groups      = "drop"
+  ) |>
+  mutate(
+    priority_pop = pop65 + dis_under65,
+    pct_65plus   = if_else(total_pop > 0, pop65 / total_pop, NA_real_),
+    pct_disabled = if_else(total_pop > 0, dis_total / total_pop, NA_real_),
+    pct_priority = if_else(total_pop > 0, priority_pop / total_pop, NA_real_)
+  )
+
+# Tract geometries filtered to populated Atlanta tracts (interior point inside boundary)
+tracts <- get_acs(
+  geography = "tract",
+  state     = "GA",
+  county    = counties,
+  variables = c(check_pop = "B01003_001"),
+  year      = 2024,
+  survey    = "acs5",
+  geometry  = TRUE
+) |>
+  select(GEOID, NAME, geometry) |>
+  st_transform(local_crs) |>
+  left_join(tract_demo, by = "GEOID") |>
+  filter(total_pop > 0) |>
+  filter(lengths(st_within(st_point_on_surface(geometry), atl_boundary)) > 0)
+
+cat("Atlanta populated tracts retained:", nrow(tracts), "\n")
+saveRDS(tracts, "outputs/atlanta_tracts_2024_corrected.rds")
+```
+
+# 2. Sample 20 Residential Building Origins per Tract
+
+Instead of collapsing an entire tract onto a single centroid, we sample `r n_samp` residential buildings per tract weighted by building footprint area. Each sampled point represents `1 / 20` of its tract's population (`pt_total_pop`, `pt_pop65`, `pt_dis_total`, `pt_priority_pop`).
+
+```{r sample-20-origins}
+res_types <- c(
+  "house", "residential", "apartments", "detached",
+  "semidetached_house", "terrace", "bungalow", "dormitory"
+)
+
+bldg_file <- bldg_paths[file.exists(bldg_paths)][1]
+if (is.na(bldg_file)) {
+  stop("OSM buildings shapefile not found. Update `bldg_paths` in the setup chunk.")
+}
+
+atl_bbox_wkt <- atl_boundary |>
+  st_transform(4326) |>
+  st_bbox() |>
+  st_as_sfc() |>
+  st_as_text()
+
+osm_bldg_all <- st_read(bldg_file, wkt_filter = atl_bbox_wkt, quiet = TRUE)
+
+bldg_tracts <- osm_bldg_all |>
+  filter(is.na(type) | type %in% res_types) |>
+  select(osm_id, type) |>
+  st_make_valid() |>
+  st_transform(local_crs) |>
+  mutate(area = as.numeric(st_area(geometry))) |>
+  filter(area > 30) |>                        # Drop sheds/garages
+  st_point_on_surface() |>
+  st_join(tracts |> select(GEOID), join = st_within) |>
+  filter(!is.na(GEOID))
+
+# Sample 20 residential buildings per tract weighted by footprint area
+sampled_origins <- bldg_tracts |>
+  group_by(GEOID) |>
+  group_modify(~ {
+    if (nrow(.x) >= n_samp) {
+      slice_sample(.x, n = n_samp, weight_by = area, replace = FALSE)
+    } else {
+      slice_sample(.x, n = n_samp, weight_by = area, replace = TRUE)
+    }
+  }) |>
+  mutate(
+    pt_id       = paste0(GEOID, "_", row_number()),
+    origin_type = "bldg_sample"
+  ) |>
+  ungroup() |>
+  st_as_sf(crs = local_crs)
+
+# Fallback: if any populated tract has 0 OSM residential buildings, sample 20 points inside polygon
+missing_tracts <- tracts |> filter(!(GEOID %in% sampled_origins$GEOID))
+if (nrow(missing_tracts) > 0) {
+  fallback_pts <- missing_tracts |>
+    group_by(GEOID) |>
+    group_modify(~ {
+      pts <- st_sample(.x$geometry, size = n_samp, type = "random") |> st_cast("POINT")
+      tibble(geometry = pts)
+    }) |>
+    mutate(
+      pt_id       = paste0(GEOID, "_", row_number()),
+      origin_type = "polygon_fallback"
+    ) |>
+    ungroup() |>
+    st_as_sf(crs = local_crs)
+  
+  sampled_origins <- bind_rows(sampled_origins, fallback_pts)
+}
+
+# Attach tract demographics and split evenly across the 20 sampled points
+sampled_origins <- sampled_origins |>
+  left_join(
+    tracts |>
+      st_drop_geometry() |>
+      select(GEOID, total_pop, pop65, dis_total, priority_pop,
+             pct_65plus, pct_disabled, pct_priority),
+    by = "GEOID"
+  ) |>
+  mutate(
+    pt_total_pop    = total_pop    / n_samp,
+    pt_pop65        = pop65        / n_samp,
+    pt_dis_total    = dis_total    / n_samp,
+    pt_priority_pop = priority_pop / n_samp
+  )
+
+cat("Total sampled origins:", nrow(sampled_origins),
+    "across", n_distinct(sampled_origins$GEOID), "tracts\n")
+table(sampled_origins$origin_type)
+
+saveRDS(sampled_origins, "outputs/sampled_20pt_origins.rds")
+```
+
+# 3. Load Network, Parks & Build Scenarios S1, S2, S3
+
+- **S1 (`S1_Baseline`):** Full integrated pedestrian network.
+- **S2 (`S2_No_Sidewalk_Non_Res`):** Drops `"No Sidewalk"` segments on non-residential roads.
+- **S3 (`S3_Poor_Sidewalk_Condition`):** Drops S2 segments plus observed `"No Sidewalk"`, `"Very Poor"`, and `"Poor"` sidewalks.
+
+```{r load-network-parks}
+net_s1 <- readRDS(net_path) |>
+  st_transform(local_crs) |>
+  activate("edges")
+
+has_sidwalk <- "SidwalkID_" %in% names(as_tibble(net_s1))
+
+net_s1 <- net_s1 |>
+  mutate(
+    edge_id    = row_number(),
+    length_m   = as.numeric(st_length(geometry)),
+    walk_min   = (length_m / walk_speed_mps) / 60,
+    project_id = if (has_sidwalk) {
+      coalesce(as.character(SidwalkID_), paste0("Edge_", edge_id))
+    } else {
+      paste0("Edge_", edge_id)
+    }
+  )
+
+# Inspect edge columns to map condition & road class cleanly
+edge_cols <- names(net_s1 |> activate("edges") |> as_tibble())
+
+# Helper to build S2 and S3 filtered networks
+# Adjust column names below if your network uses different attribute names
+cond_col <- "SWCIRatingString"
+road_col <- "highway_combined"
+
+if (is.na(cond_col)) stop("Could not find sidewalk condition column in network edges. Available: ", paste(edge_cols, collapse = ", "))
+if (is.na(road_col)) stop("Could not find road class column in network edges. Available: ", paste(edge_cols, collapse = ", "))
+
+cat("Using condition column:", cond_col, "| road class column:", road_col, "\n")
+
+res_road_vals <- c("residential", "living_street", "service", "footway", "path", "pedestrian", "cycleway", "Local")
+
+net_s2 <- net_s1 |>
+  activate("edges") |>
+  filter(!(
+    .data[[cond_col]] == "No Sidewalk" &
+      !(.data[[road_col]] %in% res_road_vals)
+  ))
+
+net_s3 <- net_s2 |>
+  activate("edges") |>
+  filter(!(.data[[cond_col]] %in% c("No Sidewalk", "Very Poor", "Poor")))
+
+park_pts <- readRDS("outputs/park_entrances_network_wgs84.rds") |> st_transform(26916)
+```
+
+# 4. Run Nearest-Park Routing Across All 3 Scenarios (20 Points / Tract)
+
+To avoid artificial negative deltas caused by origins re-snapping to a completely different street node in S3, we snap each origin and park access point to the **fixed S1 node coordinates** (within a 200 m snap threshold) and drop isolated nodes/edges per scenario.
+
+```{r run-routing}
+route_scenario <- function(net_obj, origins_sf, dest_pts, scenario_name, max_snap_m = 300) {
+  # Keep only nodes with at least 1 incident edge in this scenario
+  g <- as.igraph(net_obj)
+  active_nodes <- which(igraph::degree(g) > 0)
+  
+  nodes_sf <- net_obj |>
+    activate("nodes") |>
+    st_as_sf() |>
+    mutate(node_idx = row_number()) |>
+    filter(node_idx %in% active_nodes)
+  
+  # Snap origins to nearest active node
+  orig_match <- st_nearest_feature(origins_sf, nodes_sf)
+  orig_dist  <- as.numeric(st_distance(origins_sf, nodes_sf[orig_match, ], by_element = TRUE))
+  orig_nodes <- nodes_sf$node_idx[orig_match]
+  
+  # Snap park access points to nearest active node
+  dest_match <- st_nearest_feature(dest_pts, nodes_sf)
+  dest_dist  <- as.numeric(st_distance(dest_pts, nodes_sf[dest_match, ], by_element = TRUE))
+  dest_nodes <- unique(nodes_sf$node_idx[dest_match[dest_dist <= max_snap_m]])
+  
+  # Shortest-path distance matrix (minutes) using igraph::distances
+  w_min <- E(g)$walk_min
+  uniq_orig <- unique(orig_nodes[orig_dist <= max_snap_m])
+  
+  dmat <- igraph::distances(
+    graph   = g,
+    v       = uniq_orig,
+    to      = dest_nodes,
+    weights = w_min,
+    mode    = "all"
+  )
+  
+  min_time_by_node <- apply(dmat, 1, min)
+  min_time_by_node[is.infinite(min_time_by_node)] <- NA_real_
+  
+  node_lookup <- tibble(
+    node_idx      = uniq_orig,
+    net_walk_min  = as.numeric(min_time_by_node)
+  )
+  
+  origins_sf |>
+    st_drop_geometry() |>
+    mutate(
+      scenario     = scenario_name,
+      node_idx     = orig_nodes,
+      snap_dist_m  = orig_dist
+    ) |>
+    left_join(node_lookup, by = "node_idx") |>
+    mutate(
+      # Include snap walk time from building to curb node; mark >200m snap as unreachable
+      walk_time_min = if_else(
+        snap_dist_m <= max_snap_m & !is.na(net_walk_min),
+        net_walk_min + (snap_dist_m / walk_speed_mps) / 60,
+        NA_real_
+      )
+    ) |>
+    select(-net_walk_min)
+}
+
+res_s1 <- route_scenario(net_s1, sampled_origins, park_pts, "S1_Baseline")
+res_s2 <- route_scenario(net_s2, sampled_origins, park_pts, "S2_No_Sidewalk_Non_Res")
+res_s3 <- route_scenario(net_s3, sampled_origins, park_pts, "S3_Poor_Sidewalk_Condition")
+
+sampled_results <- bind_rows(res_s1, res_s2, res_s3) |>
+  mutate(
+    scenario = factor(
+      scenario,
+      levels = c("S1_Baseline", "S2_No_Sidewalk_Non_Res", "S3_Poor_Sidewalk_Condition")
+    )
+  )
+
+saveRDS(sampled_results, "outputs/sampled_20pt_routing_results.rds")
+```
+
+# 5. Roll Up 20-Point Results to Tract-Level Summary
+
+Aggregates the 20 sampled points per tract back into one row per tract per scenario so downstream maps, scatterplots, and t-tests remain clean and tract-based—while preserving exact **partial unreachability** (`pct_unreach`, `unreach_total_pop`, `unreach_priority_pop`).
+
+```{r rollup-tracts}
+tract_summary_20pt <- sampled_results |>
+  group_by(GEOID, scenario) |>
+  summarise(
+    total_pop            = first(total_pop),
+    pop65                = first(pop65),
+    dis_total            = first(dis_total),
+    priority_pop         = first(priority_pop),
+    pct_65plus           = first(pct_65plus),
+    pct_disabled         = first(pct_disabled),
+    pct_priority         = first(pct_priority),
+    n_pts                = n(),
+    n_reachable_pts      = sum(!is.na(walk_time_min)),
+    pct_unreach          = mean(is.na(walk_time_min)),
+    unreach_total_pop    = sum(pt_total_pop[is.na(walk_time_min)]),
+    unreach_priority_pop = sum(pt_priority_pop[is.na(walk_time_min)]),
+    walk_time_min        = if (any(!is.na(walk_time_min))) mean(walk_time_min, na.rm = TRUE) else NA_real_,
+    median_walk_min      = if (any(!is.na(walk_time_min))) median(walk_time_min, na.rm = TRUE) else NA_real_,
+    .groups              = "drop"
+  )
+
+saveRDS(tract_summary_20pt, "outputs/tract_summary_20pt.rds")
+write.csv(tract_summary_20pt, "outputs/tract_summary_20pt.csv", row.names = FALSE)
+
+tract_summary_20pt |>
+  group_by(scenario) |>
+  summarise(
+    tracts_with_access = sum(!is.na(walk_time_min)),
+    mean_walk_min      = round(mean(walk_time_min, na.rm = TRUE), 2),
+    median_walk_min    = round(median(walk_time_min, na.rm = TRUE), 2),
+    unreach_pop_total  = round(sum(unreach_total_pop, na.rm = TRUE)),
+    unreach_pop_prio   = round(sum(unreach_priority_pop, na.rm = TRUE)),
+    .groups            = "drop"
+  ) |>
+  knitr::kable(caption = "Quick Check: 20-Point Rolled-Up Tract Accessibility by Scenario")
+```

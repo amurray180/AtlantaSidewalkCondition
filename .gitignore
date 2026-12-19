@@ -1,0 +1,13 @@
+#All of my git ignores so they don't clog the repository
+
+*.zip
+*.RData
+
+old_models/
+PPT/
+SidewalkAnalysis_Complete_files/
+data/
+downloaded_image_genpop/
+geofabrik_ga/
+outputs/
+.DS_Store

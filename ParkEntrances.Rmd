@@ -1,0 +1,187 @@
+---
+title: "Park Entrances"
+author: "Aidan Murray"
+date: "2026-12-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(sf)
+library(dplyr)
+library(igraph)
+
+# 1. Load Atlanta boundary, network, and your local parks shapefile in UTM (EPSG:26916)
+atl_boundary <- readRDS("data/atlanta_boundary_26916.rds")
+ped_network  <- readRDS("outputs/network_edges_true_ped_wgs84.rds") |>
+  st_transform(26916)
+
+# Update the path (and swap `NAME` if your park name column is called something else)
+parks_sf <- st_read("data/Official_City_of_Atlanta_Parks/Official_City_of_Atlanta_Parks.shp", quiet = TRUE) |>
+  st_make_valid() |>
+  st_transform(26916) |>
+  st_filter(atl_boundary)
+
+# Check column names if you aren't sure what the park name column is called:
+# names(parks_sf)
+parks_sf <- parks_sf |>
+  filter(
+    !is.na(CLASS_2020),
+    !CLASS_2020 %in% c("PARK IN HOLDING", "GREEN SPOT", "SPECIAL FACILITY", "PLAZA")
+  )
+
+# 2. Intersect network edges with a 5m-buffered park boundary
+park_boundaries <- parks_sf |>
+  st_buffer(5) |>
+  st_boundary()
+
+raw_entrances <- st_intersection(
+  ped_network |> select(type),
+  park_boundaries |> select(PARK_NAME = NAME)  # <-- change `NAME` to match your shapefile
+) |>
+  st_collection_extract("POINT") |>
+  st_cast("POINT")
+
+# 3. Deduplicate: merge entrance points within 20m of each other
+clusters   <- st_is_within_distance(raw_entrances, dist = 20)
+cluster_id <- components(graph_from_adj_list(clusters))$membership
+
+park_entrances_new <- raw_entrances |>
+  mutate(cluster_id = cluster_id) |>
+  group_by(cluster_id) |>
+  summarise(
+    PARK_NAME = first(na.omit(PARK_NAME)),
+    edge_type = first(type),
+    .groups = "drop"
+  ) |>
+  st_centroid()
+
+park_entrances_new <- raw_entrances |>
+  mutate(cluster_id = cluster_id) |>
+  group_by(cluster_id) |>
+  summarise(
+    PARK_NAME = first(na.omit(PARK_NAME)),
+    edge_type = first(type),
+    .groups = "drop"
+  ) |>
+  st_centroid() |>
+  mutate(park_id = paste0("Park_", row_number()))
+
+
+# 4. Export lightweight WGS84 files for the HTML report
+saveRDS(st_transform(park_entrances_new, 4326), "outputs/park_entrances_network_wgs84.rds")
+saveRDS(
+  parks_sf |> select(name = NAME) |> st_transform(4326),  # <-- change `NAME` here too
+  "outputs/atlanta_parks_wgs84.rds"
+)
+```
+
+
+```{r interactive-park-entrances-map, out.width="100%"}
+park_entrances_wgs84 <- readRDS("outputs/park_entrances_network_wgs84.rds")
+parks_wgs84          <- readRDS("outputs/atlanta_parks_wgs84.rds")
+atl_boundary_wgs84   <- readRDS("data/atlanta_boundary_26916.rds") |>
+  st_transform(4326)
+
+park_popups <- sprintf(
+  "<strong>%s</strong><br/>
+   <strong>Class:</strong> %s<br/>
+   <strong>Size:</strong> %s acres",
+  ifelse(is.na(parks_wgs84$name), "Unnamed Park", parks_wgs84$name),
+  parks_wgs84$class,
+  scales::comma(parks_wgs84$acres)
+)
+
+leaflet(width = "100%", height = 550, options = leafletOptions(preferCanvas = TRUE)) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(
+    data = parks_wgs84,
+    fillColor = "#2ECC71",
+    fillOpacity = 0.35,
+    color = "#1E8449",
+    weight = 1.2,
+    popup = park_popups,
+    label = ~ifelse(is.na(name), "Unnamed Park", name),
+    highlightOptions = highlightOptions(
+      weight = 2.5,
+      color = "#0B5345",
+      fillOpacity = 0.6,
+      bringToFront = FALSE
+    ),
+    group = "Parks"
+  ) |>
+  addPolygons(
+    data = atl_boundary_wgs84,
+    fill = FALSE,
+    color = "#000000",
+    weight = 2,
+    opacity = 0.9,
+    dashArray = "5, 5",
+    group = "Atlanta Boundary"
+  ) |>
+  addCircleMarkers(
+    data = park_entrances_wgs84,
+    radius = 3,
+    color = "#145A32",
+    fillColor = "#2ECC71",
+    fillOpacity = 0.9,
+    stroke = TRUE,
+    weight = 0.8,
+    popup = ~paste0(
+      "<strong>", ifelse(is.na(PARK_NAME), "Unnamed Park", PARK_NAME), "</strong><br/>",
+      "Access via: ", edge_type
+    ),
+    group = "Park Entrances"
+  ) |>
+  addLayersControl(
+    overlayGroups = c("Atlanta Boundary", "Parks", "Park Entrances"),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors = c("#000000", "#1E8449", "#2ECC71"),
+    labels = c("Atlanta Study Boundary", "Active Parks (Click for info)", "Network Park Entrances"),
+    title = "Destinations",
+    opacity = 0.9
+  )
+```
+
+```{r}
+library(leaflet)
+library(leafpop)
+
+parks_wgs84 <- parks_sf |> st_transform(4326)
+
+leaflet(width = "100%", height = 550) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(
+    data = parks_wgs84,
+    fillColor = "#2ECC71",
+    fillOpacity = 0.4,
+    color = "#1E8449",
+    weight = 1.2,
+    popup = popupTable(parks_wgs84),
+    highlightOptions = highlightOptions(
+      weight = 2.5,
+      color = "#0B5345",
+      fillOpacity = 0.65,
+      bringToFront = TRUE
+    )
+  )
+```
+
+
+```{r}
+table(parks_sf$CLASS_2020, useNA = "ifany")
+```
+```{r}
+park_entrances_new
+```
+
+```{r}
+parks_sf
+```
+

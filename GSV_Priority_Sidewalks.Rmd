@@ -1,0 +1,237 @@
+---
+title: "Google Street View Collection — Top 10 Priority Sidewalks"
+author: "Aidan Murray"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output: html_document
+---
+
+<style type="text/css">
+  body {
+    font-family: Arial;
+  }
+</style>
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(sfnetworks)
+library(sf)
+library(tidygraph)
+library(tmap)
+library(glue)
+ttm()
+```
+
+# Step 1. Load Top 10 Priority Sidewalks & Attach Road Names and Census Tracts
+
+This chunk reads the ranked sidewalk repair/construction table, extracts the street name directly from the integrated pedestrian network edges (`s1_edges_sf`), reconstructs clean single-part `LINESTRING` geometries, and joins each segment to its intersecting Census Tract `GEOID`.
+
+```{r load-priority-sidewalks, message=FALSE, warning=FALSE}
+local_crs        <- 26916  # NAD83 / UTM Zone 16N (meters, matching master network)
+top_n            <- 25
+USE_PRIORITY_POP <- FALSE  # TRUE = Senior/Disabled Top 10 | FALSE = Gen-Pop Top 10
+
+# 1. Read ranked sidewalk table
+if (USE_PRIORITY_POP) {
+  top_tbl <- readr::read_csv(
+    "outputs/top_priority_sidewalk_repairs.csv",
+    col_types = cols(project_id = col_character()),
+    show_col_types = FALSE
+  ) |>
+    slice_head(n = top_n) |>
+    rename(rank = priority_rank, person_min_saved = prio_person_min_saved)
+} else {
+  top_tbl <- readr::read_csv(
+    "outputs/top_priority_sidewalk_repairs_genpop.csv",
+    col_types = cols(project_id = col_character()),
+    show_col_types = FALSE
+  ) |>
+    slice_head(n = top_n) |>
+    rename(rank = genpop_rank, person_min_saved = total_person_min_saved)
+}
+
+# 2. Load baseline network edges & reconstruct clean LINESTRING geometries + road names
+net_s1 <- readRDS("outputs/atlanta_integrated_network_true_ped.rds") |>
+  st_transform(local_crs)
+
+s1_edges_sf <- net_s1 |>
+  activate("edges") |>
+  st_as_sf() |>
+  mutate(
+    edge_id    = row_number(),
+    project_id = coalesce(as.character(SidwalkID_), paste0("Edge_", edge_id))
+  )
+
+# Coalesce whichever street-name column(s) exist on the network edges
+candidate_name_cols <- intersect(
+  c("name", "STREETNAME", "FULLNAME", "StreetName", "ST_NAME", "street_name", "road_name"),
+  names(s1_edges_sf)
+)
+
+if (length(candidate_name_cols) > 0) {
+  s1_edges_sf <- s1_edges_sf |>
+    mutate(
+      across(all_of(candidate_name_cols), as.character),
+      raw_road_name = coalesce(!!!rlang::syms(candidate_name_cols))
+    )
+} else {
+  warning("No standard street-name column found. Check `names(s1_edges_sf)` and add it to `candidate_name_cols`.")
+  s1_edges_sf <- s1_edges_sf |> mutate(raw_road_name = NA_character_)
+}
+
+priority_geoms <- s1_edges_sf |>
+  filter(project_id %in% top_tbl$project_id) |>
+  group_by(project_id) |>
+  summarise(
+    road_name = first(na.omit(raw_road_name)),
+    geometry  = st_union(geometry),
+    .groups   = "drop"
+  ) |>
+  st_cast("MULTILINESTRING") |>
+  mutate(geometry = st_line_merge(geometry)) |>
+  st_cast("LINESTRING", warn = FALSE) |>
+  mutate(part_len_m = as.numeric(st_length(geometry))) |>
+  group_by(project_id) |>
+  slice_max(order_by = part_len_m, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(project_id, road_name, geometry)
+
+# 3. Join attributes & attach Census Tract GEOID
+tracts_utm <- readRDS("outputs/tracts_demographics_wgs84.rds") |>
+  st_transform(local_crs) |>
+  select(tract_geoid = GEOID)
+
+edges <- top_tbl |>
+  inner_join(priority_geoms, by = "project_id") |>
+  st_as_sf(crs = local_crs) |>
+  st_join(tracts_utm, join = st_intersects, largest = TRUE) |>
+  arrange(rank) |>
+  mutate(
+    edge_id = row_number(),
+    highway = coalesce(as.character(road_type), "unknown"),
+    length  = as.numeric(st_length(geometry))
+  )
+
+cat("Loaded", nrow(edges), "priority sidewalk segments.\n")
+edges |> st_drop_geometry() |> select(rank, project_id, road_name, tract_geoid, highway)
+
+library(tigris)
+options(tigris_use_cache = TRUE)
+
+# Pull named TIGER/Line roads for Atlanta's counties
+atl_roads <- do.call(rbind, lapply(
+  c("Fulton", "DeKalb", "Clayton"),
+  function(cty) tigris::roads(state = "GA", county = cty, year = 2024)
+)) |>
+  st_transform(local_crs) |>
+  filter(!is.na(FULLNAME), FULLNAME != "") |>
+  select(road_name = FULLNAME)
+
+# Fill missing road names from the nearest named road centerline
+nearest_rd_idx  <- st_nearest_feature(edges, atl_roads)
+edges$road_name <- coalesce(edges$road_name, atl_roads$road_name[nearest_rd_idx])
+
+edges |> st_drop_geometry() |> select(rank, project_id, road_name, tract_geoid, highway)
+```
+
+```{r inspect-segments-map}
+tm_shape(edges) + tm_lines(col = "action_needed", lwd = 4)
+```
+
+---
+
+# Step 2. Sample Midpoint Coordinates & Camera Headings
+
+Calculates the midpoint (`50%`) of each segment and the forward camera bearing toward `55%` along the line, then transforms the coordinates to `EPSG:4326` for the Google Street View Static API.
+
+```{r define-and-apply-getHeading}
+getHeading <- function(line) {
+  mid_p2 <- line |>
+    st_line_sample(sample = c(0.50, 0.55)) |>
+    st_cast("POINT") |>
+    st_coordinates()
+  
+  mid_heading <- (atan2(mid_p2[2, "X"] - mid_p2[1, "X"],
+                        mid_p2[2, "Y"] - mid_p2[1, "Y"]) * 180 / pi) %% 360
+  
+  tibble(
+    type    = "mid",
+    X       = mid_p2[1, "X"],
+    Y       = mid_p2[1, "Y"],
+    heading = mid_heading
+  )
+}
+
+out_dir <- "outputs/streetview"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+edges_heading <- edges |>
+  st_geometry() |>
+  map_df(getHeading) |>
+  bind_cols(edges |> st_drop_geometry()) |>
+  st_as_sf(coords = c("X", "Y"), crs = local_crs) |>
+  st_transform(4326) |>
+  mutate(
+    X        = st_coordinates(geometry)[, "X"],
+    Y        = st_coordinates(geometry)[, "Y"],
+    heading  = round(heading %% 360, 1),
+    img_id   = row_number(),
+    img_path = sprintf("%s/top10_rank_%02d.jpg", out_dir, rank)
+  )
+```
+
+---
+
+# Step 3. Download Street View Images & Export Table for `FinalReport.Rmd`
+
+Downloads 1 outdoor Street View photo per segment into `outputs/streetview/` using `Sys.getenv("GOOGLE_API_KEY")` and writes `outputs/top10_sidewalks_streetview.csv` with `road_name` as the first column.
+
+```{r download-top10-images, message=FALSE}
+getImage <- function(iterrow) {
+  location <- paste0(round(iterrow$Y, 5), ",", round(iterrow$X, 5))
+  heading  <- iterrow$heading
+  fpath    <- iterrow$img_path
+  key      <- Sys.getenv("GOOGLE_API_KEY")
+  
+  if (key == "") stop("GOOGLE_API_KEY environment variable is not set.")
+  
+  endpoint <- paste0("https://", "maps.googleapis.com", "/maps/api/streetview")
+  request  <- glue(
+    "{endpoint}?size=600x400&location={location}&heading={heading}&fov=90&pitch=-5&source=outdoor&key={key}"
+  )
+  
+  if (!file.exists(fpath)) {
+    download.file(request, fpath, mode = "wb", quiet = TRUE)
+    Sys.sleep(0.5)
+  }
+}
+
+pb <- txtProgressBar(min = 0, max = nrow(edges_heading), style = 3)
+for (i in seq_len(nrow(edges_heading))) {
+  getImage(edges_heading[i, ])
+  setTxtProgressBar(pb, i)
+}
+close(pb)
+
+# Export clean CSV with road_name first for FinalReport.Rmd
+top10_export <- edges_heading |>
+  st_drop_geometry() |>
+  select(
+    road_name,
+    rank,
+    project_id,
+    tract_geoid,
+    action_needed,
+    highway,
+    person_min_saved,
+    img_path
+  )
+
+write.csv(top10_export, "outputs/top10_sidewalks_streetview.csv", row.names = FALSE)
+top10_export
+```
+```{r}
+net_s1
+```
+

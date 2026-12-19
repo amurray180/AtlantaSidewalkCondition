@@ -1,0 +1,303 @@
+```{r}
+library(tidyverse)
+library(tidycensus)
+library(tigris)
+library(sf)
+library(osmdata)
+library(sfnetworks)
+library(tidygraph)
+
+options(tigris_use_cache = TRUE)
+census_api_key(Sys.getenv("CENSUS_API_KEY"))
+
+local_crs <- 32616                         # UTM 16N, meters (same as labs)
+counties  <- c("Fulton", "DeKalb", "Clayton")  # Atlanta spans all three
+
+# City boundary (use your team's boundary layer instead if you already have one)
+atl_boundary <- places(state = "GA") %>%
+  filter(NAME == "Atlanta") %>%
+  st_transform(local_crs)
+```
+```{r}
+age_groups <- c("u5", "5_17", "18_34", "35_64", "65_74", "75p")
+
+# --- 1a. Lookup: Decennial P12 age-sex cells -> the 6 ACS disability age groups
+# P12_003-025 = male age bands, P12_027-049 = female age bands
+dec_lookup <- tibble(
+  variable  = sprintf("P12_%03dN", c(3:25, 27:49)),
+  sex       = rep(c("M", "F"), each = 23),
+  age_group = rep(c("u5",
+                    rep("5_17", 3),
+                    rep("18_34", 6),
+                    rep("35_64", 7),
+                    rep("65_74", 3),
+                    rep("75p", 3)), 2)
+)
+
+# --- 1b. Block age-sex counts (2020 Decennial DHC)            
+block_age <- get_decennial(
+  geography = "block", state = "GA", county = counties,
+  variables = dec_lookup$variable, sumfile = "dhc", year = 2020
+) %>%
+  left_join(dec_lookup, by = "variable") %>%
+  group_by(GEOID, sex, age_group) %>%
+  summarise(pop = sum(value), .groups = "drop") %>%
+  mutate(tract_geoid = substr(GEOID, 1, 11),
+         county      = substr(GEOID, 1, 5))
+
+
+# --- 1c. Tract disability rates by age and sex (ACS B18101)
+# For each sex: 6 "total" cells and 6 "with a disability" cells
+acs_lookup <- tibble(
+  variable  = sprintf("B18101_%03d",
+                      c(3,  6,  9, 12, 15, 18,   4,  7, 10, 13, 16, 19,  # male
+                        22, 25, 28, 31, 34, 37,  23, 26, 29, 32, 35, 38)), # female
+  sex       = rep(c("M", "F"), each = 12),
+  type      = rep(rep(c("total", "dis"), each = 6), 2),
+  age_group = rep(age_groups, 4)
+)
+
+dis_acs <- get_acs(
+  geography = "tract", state = "GA", county = counties,
+  variables = acs_lookup$variable, year = 2024, survey = "acs5"
+) %>%
+  left_join(acs_lookup, by = "variable") %>%
+  select(tract_geoid = GEOID, sex, age_group, type, estimate) %>%
+  pivot_wider(names_from = type, values_from = estimate)
+
+tract_rates <- dis_acs %>%
+  mutate(dis_rate = if_else(total > 0, dis / total, NA_real_))
+
+# County rates as a fallback when a tract has 0 people in an age group
+county_rates <- dis_acs %>%
+  mutate(county = substr(tract_geoid, 1, 5)) %>%
+  group_by(county, sex, age_group) %>%
+  summarise(county_rate = sum(dis) / sum(total), .groups = "drop")
+
+# --- 1d. Apply rates to blocks
+block_dis <- block_age %>%
+  left_join(tract_rates %>% select(tract_geoid, sex, age_group, dis_rate),
+            by = c("tract_geoid", "sex", "age_group")) %>%
+  left_join(county_rates, by = c("county", "sex", "age_group")) %>%
+  mutate(dis_rate = coalesce(dis_rate, county_rate),
+         est_dis  = pop * dis_rate,
+         senior   = age_group %in% c("65_74", "75p")) %>%
+  group_by(GEOID) %>%
+  summarise(pop65       = sum(pop[senior]),
+            dis_total   = sum(est_dis),
+            dis_under65 = sum(est_dis[!senior]),
+            .groups = "drop") %>%
+  # "disabled and/or senior" without double counting:
+  mutate(priority_pop = pop65 + dis_under65)
+
+# --- 1e. Block polygons with total population, clipped to Atlanta
+blocks <- get_decennial(                                       # NEW: get_decennial
+  geography = "block", state = "GA", county = counties,
+  variables = c(total_pop = "P1_001N"), sumfile = "dhc",
+  year = 2020, geometry = TRUE, output = "wide"
+) %>%
+  st_transform(local_crs) %>%
+  filter(total_pop > 0) %>%
+  # keep blocks whose interior point falls inside the city (avoids border slivers)
+  filter(lengths(st_within(st_point_on_surface(geometry), atl_boundary)) > 0) %>%
+  left_join(block_dis, by = "GEOID")
+
+# --- 1f. Sanity check: block estimates summed to tracts vs. ACS tract totals
+check <- blocks %>%
+  st_drop_geometry() %>%
+  mutate(tract_geoid = substr(GEOID, 1, 11)) %>%
+  group_by(tract_geoid) %>%
+  summarise(est_dis = sum(dis_total)) %>%
+  left_join(dis_acs %>% group_by(tract_geoid) %>% summarise(acs_dis = sum(dis)),
+            by = "tract_geoid")
+summary(check$est_dis / check$acs_dis)   # should cluster around 1
+```
+```{r}
+# --- 2a. Building footprints from Geofabrik OSM extract (dated 2026-11-30)
+res_types <- c("house", "residential", "apartments", "detached",
+               "semidetached_house", "terrace", "bungalow", "dormitory")
+
+# Unzip only the buildings layer
+unzip("georgia-261130-free.shp.zip",
+      files = paste0("gis_osm_buildings_a_free_1.",
+                     c("shp", "shx", "dbf", "prj", "cpg")),
+      exdir = "geofabrik_ga")
+
+list.files("geofabrik_ga")   # should list the buildings files
+
+# Read only buildings inside Atlanta's bounding box
+atl_bbox_wkt <- atl_boundary %>%
+  st_transform(4326) %>%
+  st_bbox() %>%
+  st_as_sfc() %>%
+  st_as_text()
+
+osm_bldg_all <- st_read("data/georgia-261130-free.shp/gis_osm_buildings_a_free_1.shp",
+                        wkt_filter = atl_bbox_wkt, quiet = TRUE)
+
+# Plain "building=yes" shows up as an empty type in Geofabrik files
+bldg <- osm_bldg_all %>%
+  filter(is.na(type) | type %in% res_types) %>%
+  select(osm_id, type) %>%
+  st_make_valid() %>%
+  st_transform(local_crs) %>%
+  mutate(area = as.numeric(st_area(geometry))) %>%
+  filter(area > 30) %>%                          # drop sheds/garages
+  st_point_on_surface() %>%
+  st_join(blocks %>% select(GEOID), join = st_within) %>%
+  filter(!is.na(GEOID))
+
+nrow(bldg)   # expect tens of thousands
+
+# --- 2b. Area-weighted centre of buildings in each block
+xy <- st_coordinates(bldg)
+
+pw_centroids <- bldg %>%
+  st_drop_geometry() %>%
+  mutate(x = xy[, 1], y = xy[, 2]) %>%
+  group_by(GEOID) %>%
+  summarise(x = weighted.mean(x, area),
+            y = weighted.mean(y, area),
+            n_bldg = n(), .groups = "drop") %>%
+  st_as_sf(coords = c("x", "y"), crs = local_crs)
+
+# --- 2c. Final origin points: weighted centre if available, else point on surface
+block_pts <- blocks %>%
+  st_point_on_surface() %>%
+  mutate(origin_type = "point_on_surface")
+
+has_bldg <- block_pts$GEOID %in% pw_centroids$GEOID
+st_geometry(block_pts)[has_bldg] <-
+  st_geometry(pw_centroids)[match(block_pts$GEOID[has_bldg], pw_centroids$GEOID)]
+block_pts$origin_type[has_bldg] <- "pop_weighted"
+
+table(block_pts$origin_type)
+```
+
+```{r}
+
+# --- 2d. Snap origins to the team's sidewalk network (Scenario base, EPSG:26916)
+net <- readRDS("outputs/atlanta_integrated_network_true_ped.rds")
+team_boundary <- readRDS("data/atlanta_boundary_26916.rds")
+team_crs <- st_crs(net)
+
+block_pts <- block_pts %>%
+  st_transform(team_crs) %>%
+  st_filter(st_transform(team_boundary, team_crs))
+
+nodes <- net %>% activate("nodes") %>% st_as_sf()
+idx   <- st_nearest_feature(block_pts, nodes)
+
+block_pts <- block_pts %>%
+  mutate(node_id     = idx,
+         snap_dist_m = as.numeric(st_distance(geometry, nodes[idx, ],
+                                              by_element = TRUE)))
+
+nrow(block_pts)
+summary(block_pts$snap_dist_m)
+sum(block_pts$snap_dist_m > 200)
+
+block_pts %>%
+  st_drop_geometry() %>%
+  summarise(pop_far = sum(total_pop[snap_dist_m > 200]),
+            pct_far = 100 * pop_far / sum(total_pop))
+
+saveRDS(block_pts, "data/block_origins_v1.rds")
+
+```
+
+
+
+
+
+```{r}
+# --- 2e. OPTIONAL "best" version: every residential building is an origin
+bldg_origins <- bldg %>%
+  group_by(GEOID) %>%
+  mutate(share = area / sum(area)) %>%
+  ungroup() %>%
+  left_join(blocks %>% st_drop_geometry() %>%
+              select(GEOID, total_pop, priority_pop), by = "GEOID") %>%
+  mutate(pop      = total_pop * share,
+         priority = priority_pop * share)
+# Tens of thousands of origins: only route from these if Yanni's runs can handle it.
+
+```
+
+```{r}
+# --- Map: block origin points over satellite imagery
+library(leaflet)
+
+# leaflet needs lon/lat (EPSG:4326)
+pts_ll      <- st_transform(block_pts, 4326)
+blocks_ll   <- st_transform(blocks, 4326)
+boundary_ll <- st_transform(team_boundary, 4326)
+
+# Colours for the two origin types
+pal <- colorFactor(palette = c("cyan", "red"),
+                   levels  = c("pop_weighted", "point_on_surface"))
+
+leaflet() %>%
+  # Background maps
+  addProviderTiles("Esri.WorldImagery", group = "Satellite") %>%
+  addProviderTiles("OpenStreetMap",     group = "Streets") %>%
+  addProviderTiles("CartoDB.Positron",  group = "Light") %>%
+
+  # City boundary
+  addPolylines(data = boundary_ll, color = "yellow", weight = 2,
+               group = "City boundary") %>%
+
+  # Block outlines (hidden at start; tick the box to show)
+  addPolygons(data = blocks_ll, color = "white", weight = 0.4,
+              fill = FALSE, group = "Block outlines") %>%
+
+  # Origin points
+  addCircleMarkers(data = pts_ll,
+                   radius = 0.5, stroke = FALSE, fillOpacity = 0.9,
+                   fillColor = ~pal(origin_type),
+                   popup = ~paste0(
+                     "<b>Block:</b> ", GEOID,
+                     "<br><b>Origin type:</b> ", origin_type,
+                     "<br><b>Population:</b> ", total_pop,
+                     "<br><b>65+:</b> ", pop65,
+                     "<br><b>Disabled (est.):</b> ", round(dis_total),
+                     "<br><b>Priority pop:</b> ", round(priority_pop),
+                     "<br><b>Snap distance:</b> ", round(snap_dist_m), " m"),
+                   group = "Origins") %>%
+
+  # Legend and layer switcher
+  addLegend(position = "bottomright", pal = pal, values = pts_ll$origin_type,
+            title = "Origin type", group = "Origins") %>%
+  addLayersControl(baseGroups    = c("Satellite", "Streets", "Light"),
+                   overlayGroups = c("Origins", "Block outlines", "City boundary"),
+                   options = layersControlOptions(collapsed = FALSE)) %>%
+  hideGroup("Block outlines")
+```
+
+```{r}
+# 1. Citywide Atlanta Totals & Shares (Block-level summed)
+blocks |>
+  st_drop_geometry() |>
+  summarise(
+    n_blocks         = n(),
+    total_pop        = sum(total_pop, na.rm = TRUE),
+    seniors_65plus   = sum(pop65, na.rm = TRUE),
+    pct_65plus       = round(100 * seniors_65plus / total_pop, 2),
+    disabled_est     = round(sum(dis_total, na.rm = TRUE)),
+    pct_disabled     = round(100 * disabled_est / total_pop, 2),
+    priority_pop_est = round(sum(priority_pop, na.rm = TRUE)),
+    pct_priority     = round(100 * priority_pop_est / total_pop, 2)
+  )
+
+# 2. Male vs. Female Disability Rate Check (catches B18101 index bugs immediately)
+dis_acs |>
+  group_by(sex) |>
+  summarise(
+    acs_total    = sum(total, na.rm = TRUE),
+    acs_disabled = sum(dis, na.rm = TRUE),
+    pct_disabled = round(100 * acs_disabled / acs_total, 2),
+    .groups      = "drop"
+  )
+```
+
+

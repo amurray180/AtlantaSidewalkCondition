@@ -1,0 +1,855 @@
+---
+title: "Where the Sidewalk Ends"
+subtitle: "How Missing and Degraded Sidewalks Reshape Park Access Across Atlanta"
+author: "Aidan Murray, Reem Ashima, Yanni Xu, Dymon Lyndsay"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float:
+      collapsed: false
+    code_folding: hide
+    self_contained: true
+    df_print: paged
+---
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, fig.align = "center")
+
+library(tidyverse)
+library(units)
+library(sf)
+library(leaflet)
+library(tidycensus)
+library(tigris)
+library(leafsync)
+library(sfnetworks)
+library(tidygraph)
+library(igraph)
+library(ggplot2)
+library(patchwork)
+library(ragg)
+library(scales)
+library(htmlwidgets)
+
+options(tigris_use_cache = TRUE)
+dir.create("outputs", showWarnings = FALSE)
+```
+
+
+# Abstract
+
+Standard walkability metrics often assume that wherever a road exists, pedestrians can travel safely—overlooking whether a sidewalk is present or physically passable. To measure the real-world cost of sidewalk disrepair and coverage gaps, this study integrates [Propel ATL's Sidewalk Condition Survey](https://www.arcgis.com/home/item.html?id=b98b545b79604fdcb7598e059181ea44#overview){target="_blank"}, OpenStreetMap walkways and trails (including the Atlanta Beltline), City of Atlanta park entrances, and 2024 American Community Survey (ACS) tract-level demographics into a connected pedestrian network. Using three progressive network scenarios—an ideal baseline (S1), a network excluding non-residential roads without sidewalks (S2), and a constrained network additionally removing sidewalks rated *Poor* or *Very Poor* (S3); we model walking times to the nearest park across Atlanta's 172 census tracts. Progressive pruning raises mean walk time from 10.58 minutes in S1 to 11.08 minutes in S2 and 12.06 minutes in S3, showing that sidewalk disrepair imposes nearly twice the average delay of missing infrastructure alone. While the citywide median delay is zero, 71 tracts experience longer walks—including detours adding up to 76 minutes—revealing a clear spatial divide between missing sidewalks on Atlanta's periphery and deteriorating sidewalks in older urban-core neighborhoods. Priority populations (older adults aged 65+ and residents with disabilities) face longer baseline walks, though their average S1-to-S3 delay (+1.21 minutes) is slightly smaller than that of non-priority residents (+1.53 minutes). Finally, ranking individual sidewalk corridors by resident person-minutes saved reveals an 86% overlap between the top 100 general-population and priority-population projects, giving city planners a targeted roadmap that pairs core maintenance with peripheral construction to advance equitable park access.
+
+
+# Introduction
+
+Sidewalks and walking at times can be something we take for granted—the assumption that we will be able to walk to our daily errands without a second thought. But for some, this is not the case. [Beth Beckley](https://bittersoutherner.com/cant-get-there-from-here-sidewalk-disrepair-disability){target="_blank"} is a 30-year-old Atlanta resident who uses a wheelchair. She had her experiences documented and talks about how she tries to navigate Atlanta with impassable sidewalks that are long overdue for repair. Her story highlights how these broken sidewalks that are a mere nuisance or the occasional stumble for some of us become impassable or completely unsafe for those of us who are prone to falling or those who use wheelchairs. In addition, many places in and outside of the city don't even have the infrastructure that allows pedestrians to walk alongside the road safely. Despite how stark these barriers can be, most pedestrian accessibility network analyses treat all sidewalks as equally walkable. A park may be a half-mile drive, but due to missing links or degraded panels in a sidewalk network, it may force a detour, or possibly cut off an area entirely from being able to walk to their nearest park safely, where proximity no longer means equal access.
+
+This project asks: **How does sidewalk availability and condition affect walking access to parks across Atlanta, and where are these impacts most consequential?** By progressively pruning a citywide sidewalk network based on real-world sidewalk condition data, this paper quantifies where Atlanta's infrastructure breaks down, whether older and disabled people are disproportionately affected, and pinpoint certain areas where either repairing or replacing specific sidewalk corridors would save people the most time and access.
+
+# Data
+This analysis integrates four primary datasets to build the pedestrian network and model park-access routes.
+
+### Propel ATL Sidewalk Condition Survey
+The primary dataset is [Propel ATL's sidewalk condition survey](https://www.arcgis.com/home/item.html?id=b98b545b79604fdcb7598e059181ea44#overview){target="_blank"}. The data takes all sidewalks that are on unclassified, residential, tertiary, secondary, and primary road types, and then grades them on a variety of factors, finally creating a Sidewalk Condition Index, which measures the quality of the sidewalk from 0-100. The sidewalks are then binned into 8 categories, from 'No Sidewalk' and 'Very Poor' to 'Very Good' and 'Excellent'.
+
+![Propel ATL Sidewalk Condition Survey](FinalProject/PropelSidewalkPicture.png)
+
+
+### OpenStreetMap Sidewalk and Trails
+One of the issues with Propel's sidewalk data is that it doesn't take into account sidewalks that are on trunk roads and state highways, and other walking paths through parks, greenways or cyclepaths. This fills in the gaps in the network that Propel missed. This also includes the Beltline multi-use path as well.
+
+### ACS Survey
+The ACS 5-year estimates were retrieved at the census tract level for age and disability status. This study combined residents aged 65–74 and 75+ to capture the elderly population, then added residents under 65 with a disability—splitting by age to avoid double-counting older adults who also have a disability—to estimate each tract's priority population.
+
+The census tract geometries were also used as our starting points, in which the centroids were used as the starting points for all routes.
+
+<style>
+.info.legend.compact-legend {
+  font-size: 11px;
+  line-height: 14px;
+  padding: 5px 7px;
+}
+.info.legend.compact-legend i {
+  width: 12px;
+  height: 12px;
+  margin-top: 1px;
+}
+</style>
+```{r interactive-demographic-maps, out.width="100%"}
+library(leafsync)
+library(scales)
+
+tracts_demo <- readRDS("outputs/tracts_demographics_wgs84.rds")
+
+make_demo_map <- function(data, col_name, title, palette = "YlOrRd") {
+  vals <- data[[col_name]]
+  pal  <- colorNumeric(palette = palette, domain = vals, na.color = "#2b2b2b")
+  
+  labels <- sprintf(
+    "<strong>Tract %s</strong><br/>%s: %s",
+    data$GEOID,
+    title,
+    comma(round(vals, 1))
+  ) |> lapply(htmltools::HTML)
+  
+  leaflet(data, height = 450, options = leafletOptions(preferCanvas = TRUE)) |>
+    addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+    addPolygons(
+      fillColor = ~pal(vals),
+      fillOpacity = 0.6,
+      color = "#111111",
+      weight = 0.6,
+      highlightOptions = highlightOptions(
+        weight = 2,
+        color = "#FFFFFF",
+        fillOpacity = 0.95,
+        bringToFront = TRUE
+      ),
+      label = labels
+    ) |>
+    addLegend(
+      position = "bottomright",
+      pal = pal,
+      values = vals,
+      title = title,
+      opacity = 0.9
+    )
+}
+
+m_priority <- make_demo_map(tracts_demo, "priority_pop", "Priority Pop", "YlOrRd")
+m_elderly  <- make_demo_map(tracts_demo, "pop65",  "Elderly Pop (65+)", "PuBu")
+m_disabled <- make_demo_map(tracts_demo, "dis_total", "Disabled Pop", "BuPu")
+
+sync(m_priority, m_elderly, m_disabled, ncol = 3)
+```
+
+
+
+### Parks
+The parks were pulled from Atlanta's GIS webpage. Parks were chosen as the destination as a park can be used by everyone, and does not target itself to a certain group. To get them to become the destinations, each park polygon was intersected with our integrated sidewalk network and wherever the sidewalk network and park intersected, it created a park entrance, which then was used as a destination for our routing.
+
+```{r interactive-park-entrances-map, out.width="100%"}
+park_entrances_wgs84 <- readRDS("outputs/park_entrances_network_wgs84.rds")
+parks_wgs84          <- readRDS("outputs/atlanta_parks_wgs84.rds")
+atl_boundary_wgs84   <- readRDS("data/atlanta_boundary_26916.rds") |>
+  st_transform(4326)
+
+park_popups <- sprintf(
+  "<strong>%s</strong><br/>
+   <strong>Class:</strong> %s<br/>
+   <strong>Size:</strong> %s acres",
+  ifelse(is.na(parks_wgs84$name), "Unnamed Park", parks_wgs84$name),
+  parks_wgs84$class,
+  scales::comma(parks_wgs84$acres)
+)
+
+leaflet(width = "100%", height = 550, options = leafletOptions(preferCanvas = TRUE)) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(
+    data = parks_wgs84,
+    fillColor = "#2ECC71",
+    fillOpacity = 0.35,
+    color = "#1E8449",
+    weight = 1.2,
+    popup = park_popups,
+    label = ~ifelse(is.na(name), "Unnamed Park", name),
+    highlightOptions = highlightOptions(
+      weight = 2.5,
+      color = "#0B5345",
+      fillOpacity = 0.6,
+      bringToFront = FALSE
+    ),
+    group = "Parks"
+  ) |>
+  addPolygons(
+    data = atl_boundary_wgs84,
+    fill = FALSE,
+    color = "#000000",
+    weight = 2,
+    opacity = 0.9,
+    dashArray = "5, 5",
+    group = "Atlanta Boundary",
+    options = pathOptions(interactive = FALSE)
+  ) |>
+  addCircleMarkers(
+    data = park_entrances_wgs84,
+    radius = 3,
+    color = "#145A32",
+    fillColor = "#2ECC71",
+    fillOpacity = 0.9,
+    stroke = TRUE,
+    weight = 0.8,
+    popup = ~paste0(
+      "<strong>", ifelse(is.na(PARK_NAME), "Unnamed Park", PARK_NAME), "</strong><br/>",
+      "Access via: ", edge_type
+    ),
+    group = "Park Entrances"
+  ) |>
+  addLayersControl(
+    overlayGroups = c("Atlanta Boundary", "Parks", "Park Entrances"),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors = c("#000000", "#1E8449", "#2ECC71"),
+    labels = c("Atlanta Study Boundary", "Active Parks (Click for info)", "Network Park Entrances"),
+    title = "Destinations",
+    opacity = 0.9
+  )
+```
+
+
+# Data Cleaning and Methods
+
+### Network Creation
+The data cleaning process always was rigorous and required careful consideration. The network was first started by adding the sidewalk condition survey and OpenStreetMap's street and trail data. If there was a case where OpenStreetMap had sidewalk information and the sidewalk survey claimed there was not, the OpenStreetMap data was used instead, otherwise the sidewalk condition survey was used primarily. 
+
+Another issue with the sidewalk condition survey was that each sidewalk segment was not connected from node to node. This meant that each sidewalk had to 'snap' to its nearest neighbor. The logic there was to check whether there was another sidewalk within 30 meters to each node that only had one connection. Then they were connected to each other.
+
+Now with all neighboring sidewalks connected we were left with the issue of blocks. Since the sidewalk condition survey was **only** sampling sidewalks, and not a network, crosswalks were excluded from the dataset leaving the network of disconnected blocks, like seen below.
+![Disconnected Blocks in Midtown, impossible for an imaginary walker to cross the road.](FinalProject/MidtownBlocks.png)
+
+To fix this issue, circles were added to each intersection using the OpenStreetMap Network. The radius of the circle was dependent on what the road type was, the larger the road type, the larger the radius. Then whatever sidewalk nodes fell within these circles were connected using a convex hull, where it would cut the circle where the perimeter of the circle and the sidewalk intersects. This is seen in the visual below.
+![Up Close View of work done to create the network.](FinalProject/NetworkCreation_Up_Close.png)
+
+Finally, the sf_network is created along with computing the travel time, which the industry-standard 20 minutes per mile (4.8 km/h) were used. Below is the full network of the city, each color representing where each segment originated from.
+
+<style>
+.leaflet-container { background: #000000 !important; }
+</style>
+
+```{r interactive-full-network-check-true-ped, out.width="100%"}
+all_network_edges_tp_wgs84 <- readRDS("outputs/network_edges_true_ped_wgs84.rds")
+
+edges_sw_tp        <- all_network_edges_tp_wgs84 |> filter(type == "sidewalk")
+edges_osm_sw_tp    <- all_network_edges_tp_wgs84 |> filter(type == "osm_sidewalk_backup")
+edges_osm_trail_tp <- all_network_edges_tp_wgs84 |> filter(type == "osm_trail_backup")
+edges_beltline_tp  <- all_network_edges_tp_wgs84 |> filter(type %in% c("beltline", "beltline_connector"))
+edges_snaps_tp     <- all_network_edges_tp_wgs84 |> filter(type == "dead_end_snap")
+edges_rings_tp     <- all_network_edges_tp_wgs84 |> filter(type == "intersection_ring")
+
+leaflet(width = "100%", height = 550, options = leafletOptions(preferCanvas = TRUE)) |>
+  addPolylines(data = edges_sw_tp, color = "#9E9E9E", weight = 1.2, opacity = 0.7, group = "Sidewalks (Primary)") |>
+  addPolylines(data = edges_osm_sw_tp, color = "#FDB863", weight = 1.8, opacity = 0.85, group = "OSM Sidewalk Backup") |>
+  addPolylines(data = edges_osm_trail_tp, color = "#2ECC71", weight = 2.4, opacity = 0.9, group = "OSM Trail / Path Backup") |>
+  addPolylines(data = edges_beltline_tp, color = "#FF00FF", weight = 3, opacity = 0.95, group = "Beltline & Connectors") |>
+  addPolylines(data = edges_snaps_tp, color = "#00BFC4", weight = 2.2, opacity = 0.9, group = "Dead-End Snaps") |>
+  addPolylines(data = edges_rings_tp, color = "#E4572E", weight = 2.2, opacity = 0.9, group = "Intersection Crosswalks") |>
+  addLayersControl(
+    overlayGroups = c(
+      "Sidewalks (Primary)",
+      "OSM Sidewalk Backup",
+      "OSM Trail / Path Backup",
+      "Beltline & Connectors",
+      "Dead-End Snaps",
+      "Intersection Crosswalks"
+    ),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors = c("#9E9E9E", "#FDB863", "#2ECC71", "#FF00FF", "#00BFC4", "#E4572E"),
+    labels = c(
+      "Official Sidewalk Inventory",
+      "OSM Sidewalk / Footway Backup",
+      "OSM Trail / Multi-Use Path Backup",
+      "Atlanta Beltline & Connectors",
+      "Dead-End Gap Snaps",
+      "Intersection Crosswalk Rings"
+    ),
+    title = "True Pedestrian Network Check",
+    opacity = 0.9
+  )
+```
+
+### Creation of the 3 Networks
+
+One of the crucial parts of the study was to compare 3 different scenarios of the sidewalks. The first scenario is the ideal scenario (S1), where one could walk through along any place where there was a sidewalk edge in our network. This network was a baseline to compare the other sidewalk networks to and see how they compare. The second sidewalk network (S2) was closer to our ground truth, which removed edges labeled 'No Sidewalk' along non-residential roads. Residential road types were kept because the speed limits for these roads most of the time are around 25 miles per hour, relatively a slower speed that is more conducive to pedestrians walking along the side of the road compared to a primary road whose speed limit is 45 miles per hour and often cars driving faster than that. The third and most restrictive network (S3) was built off S2, and also removed sidewalks whose Sidewalk Condition Score label was 'Very Poor' or 'Poor'. This removed the worst of the sidewalks, one that may be impassable to those in wheelchairs or pushing strollers, or those who are elderly who are more prone to falling.
+![The Three Different Networks](FinalProject/networks_s1_s2_s3_comparison.png)
+From the city level, the networks look very similar, but if the edges removed are highlighted, it becomes much clearer:
+![What was removed at each network iteration](FinalProject/removed_sidewalks_by_filter.png)
+ The roads that don't have the sidewalks seem to be on the perimeter of the city limits. There appears to be little priority given to building sidewalks along the city's periphery. On the other hand, the areas that have the highest concentration of poor sidewalks seem to be in the older parts of the city, possibly even falling mostly within those old city limits. These areas include Downtown, Old Fourth Ward, Inman Park, Vine City, and Bankhead.
+
+This highlights the two existing issues in Atlanta. Atlanta doesn't seem to struggle with creating sidewalks or maintaining sidewalks, but both in very distinct areas. Atlanta seems to struggle within the current sidewalk network in the center of the city, while also struggling to add to the existing network on the peripherals.
+
+### Running the Networks
+
+The centroid was used as the starting point for travel for all census tracts. However, not all centroids were adjacent to a road or a sidewalk network. So, there is a buffer that was given to the centroid of 1 kilometer, making sure that a route could at least be started, and to prevent a tract from being marked 'incomplete' because the centroid was located in an area not close to the road/sidewalk network (such as a park, brownfield, or apartment complex). This did lead to some interesting results that will be mentioned later. The networks were compared often, using a time delta between the typically slower network, S3, and the ideal network S1.
+
+Further into the analysis, the study pinpoints certain areas that are in need of repair, sorting it by people minutes, which is the population multiplied by the number of minutes saved between S3 and S1. A quadrant analysis will be done to give planners an idea of areas that are more affected and more sensitive to delays and sidewalk imperfections.
+
+# Results
+
+Progressively removing non-residential road segments without sidewalks (S2) and observed Poor/Very Poor sidewalks (S3) shifts Atlanta's walking-time distribution rightward and delays many tracts' walk times to their nearest park.
+
+```{r results-five-num-table}
+five_num <- readr::read_csv("outputs/scenario_five_number_summary.csv", show_col_types = FALSE)
+
+knitr::kable(
+  five_num,
+  col.names = c(
+    "Scenario", "Total Tracts", "Reachable", "Unreachable",
+    "Min", "Q1", "Median", "Q3", "Max", "Mean", "SD"
+  ),
+  caption = "Walk Time to Nearest Park (Minutes) Across Network Scenarios"
+)
+```
+All 3 networks can reach 170/172, with those 2 tracts that cannot reach any parks are the 2 that are in the Emory exclave, where there are no sidewalk or roads that connect back into the city without leaving the city limits. In our ideal network we see that the average time to reach a park was 10 minutes and 35 seconds, or roughly a half mile walk. The maximum time was nearly 1 hour and 25 minutes. In our realistic network (S2), the average time jumps to 11 minutes and 5 seconds, about a 30 second increase in walk times. The maximum does increase to a little over 2 hours to walk to the nearest park. Finally, in the sidewalk network that removed the poor and very poor sidewalks (S3), the average walk time increases to 12 minutes and 4 seconds, while the maximum time is only 1 hour 31 minutes and 53 seconds. The reason why the maximum dropped is because of the aforementioned buffer with the centroid, where when the filter was applied to the data, it removed the sidewalks that were being targeted. From there the 1000 meter jump occurs to the nearest sidewalk, which in this case would be closer to the park, allowing for the maximum time to decrease. We can see a similar thing with the median times, which are all roughly equal, but where the S2 network states to be faster than S1, our ideal network.
+
+![Walk Time Distributions](FinalProject/walk_time_histograms_by_scenario.png)
+The distributions of the network display what changes between the networks. When each filter is applied, the tail generally starts to shift right at each filter. In the ideal network the peak is much higher and more concentrated around that peak; it diminishes over the filters and the center shifts to the right.
+
+<style>
+.info.legend.compact-legend {
+  font-size: 11px;
+  line-height: 14px;
+  padding: 5px 7px;
+}
+.info.legend.compact-legend i {
+  width: 12px;
+  height: 12px;
+  margin-top: 1px;
+}
+</style>
+```{r synced-scenario-maps, out.width="100%"}
+# Load lightweight pre-computed files (already simplified & in WGS84)
+tracts_wgs84 <- readRDS("outputs/tracts_demographics_wgs84.rds") |>
+  mutate(GEOID = as.character(GEOID))
+
+all_scenarios <- readr::read_csv(
+  "outputs/all_scenarios_travel_time.csv",
+  col_types = cols(GEOID = col_character(), selected_park = col_character()),
+  show_col_types = FALSE
+)
+
+parks_wgs84 <- readRDS("outputs/park_entrances_network_wgs84.rds")
+if (!"PARK_NAME" %in% names(parks_wgs84) && "park_name" %in% names(parks_wgs84)) {
+  parks_wgs84 <- parks_wgs84 |> rename(PARK_NAME = park_name)
+}
+if (!"park_id" %in% names(parks_wgs84)) {
+  parks_wgs84 <- parks_wgs84 |> mutate(park_id = paste0("Park_", row_number()))
+}
+
+park_lookup <- parks_wgs84 |>
+  st_drop_geometry() |>
+  distinct(park_id, .keep_all = TRUE) |>
+  select(park_id, PARK_NAME)
+
+prep_scen_sf <- function(scen_name) {
+  tracts_wgs84 |>
+    left_join(
+      all_scenarios |> filter(scenario == scen_name),
+      by = "GEOID"
+    ) |>
+    left_join(park_lookup, by = c("selected_park" = "park_id"))
+}
+
+tracts_s1 <- prep_scen_sf("S1_Baseline")
+tracts_s2 <- prep_scen_sf("S2_No_Sidewalk_Non_Res")
+tracts_s3 <- prep_scen_sf("S3_Poor_Sidewalk_Condition")
+
+# Shared binned scale so the 2-hour S2 outlier doesn't wash out 5–20 min differences
+max_walk  <- max(35, ceiling(max(all_scenarios$walk_time_min, na.rm = TRUE)))
+time_bins <- c(0, 5, 10, 15, 20, 30, max_walk)
+
+pal_time <- colorBin(
+  palette  = "magma",
+  domain   = c(0, max_walk),
+  bins     = time_bins,
+  reverse  = TRUE,
+  na.color = "#666666"
+)
+
+build_time_map <- function(tracts_sf, title_label) {
+  popups <- sprintf(
+    "<strong>%s</strong><br/>
+     <strong>Tract:</strong> %s<br/>
+     <strong>Walk Time:</strong> %s<br/>
+     <strong>Nearest Park:</strong> %s",
+    title_label,
+    tracts_sf$GEOID,
+    ifelse(is.na(tracts_sf$walk_time_min), "Unreachable", paste0(round(tracts_sf$walk_time_min, 1), " min")),
+    ifelse(is.na(tracts_sf$PARK_NAME), "None", tracts_sf$PARK_NAME)
+  )
+
+  leaflet(tracts_sf, height = 450, options = leafletOptions()) |>
+    addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+    addPolygons(
+      fillColor   = ~pal_time(walk_time_min),
+      weight      = 0.7,
+      color       = "#FFFFFF",
+      fillOpacity = 0.7,
+      popup       = popups,
+      highlightOptions = highlightOptions(
+        weight       = 2,
+        color        = "#000000",
+        fillOpacity  = 0.92,
+        bringToFront = FALSE
+      ),
+      group = "Census Tracts"
+    ) |>
+    addCircleMarkers(
+      data        = parks_wgs84,
+      radius      = 2.5,
+      fillColor   = "#2ECC71",
+      color       = "#145A32",
+      weight      = 0.7,
+      fillOpacity = 0.85,
+      popup       = ~paste0("<strong>Park:</strong> ", ifelse(is.na(PARK_NAME), "Unnamed Park", PARK_NAME)),
+      group       = "Park Entrances"
+    ) |>
+    addLayersControl(
+      overlayGroups = c("Census Tracts", "Park Entrances"),
+      options       = layersControlOptions(collapsed = TRUE)
+    ) |>
+    hideGroup("Park Entrances") |>
+    addLegend(
+      pal      = pal_time,
+      values   = c(0, max_walk, NA),
+      title    = paste0(title_label, "<br/>(min)"),
+      na.label = "Unreachable",
+      position = "bottomright",
+      opacity  = 0.9
+    )
+}
+
+map_s1 <- build_time_map(tracts_s1, "S1: Ideal Baseline")
+map_s2 <- build_time_map(tracts_s2, "S2: Missing Sidewalks")
+map_s3 <- build_time_map(tracts_s3, "S3: Poor Condition")
+
+leafsync::sync(map_s1, map_s2, map_s3, ncol = 3)
+```
+
+The map above also shows the walktime for the 3 networks as well, showing how they change depending on the network. It is clear that some areas see a large change in their time, such as some of the tracts on the west side of the city, as well as the southern edges of the city. 
+
+We can evaluate how each tract time changed between the networks.
+
+```{r interactive-delta-map-s1-to-s3, out.width="100%"}
+# Load lightweight pre-computed files (already simplified & in WGS84)
+tracts_wgs84 <- readRDS("outputs/tracts_demographics_wgs84.rds") |>
+  mutate(GEOID = as.character(GEOID))
+
+scenario_comparison <- readr::read_csv(
+  "outputs/scenario_comparison_wide.csv",
+  col_types = cols(GEOID = col_character()),
+  show_col_types = FALSE
+)
+
+atl_boundary_wgs84 <- readRDS("data/atlanta_boundary_26916.rds") |>
+  st_as_sf() |>
+  st_transform(4326)
+
+parks_wgs84 <- readRDS("outputs/park_entrances_network_wgs84.rds")
+if (!"PARK_NAME" %in% names(parks_wgs84) && "park_name" %in% names(parks_wgs84)) {
+  parks_wgs84 <- parks_wgs84 |> rename(PARK_NAME = park_name)
+}
+
+# Join S1 -> S3 comparison & bin into readable delay tiers
+delta_wgs84 <- tracts_wgs84 |>
+  left_join(scenario_comparison, by = "GEOID") |>
+  mutate(
+    delta_tier = case_when(
+      !is.na(S1_Baseline) & is.na(S3_Poor_Sidewalk_Condition) ~ "Newly Unreachable in S3",
+      is.na(S1_Baseline)  & is.na(S3_Poor_Sidewalk_Condition) ~ "Unreachable (S1 & S3)",
+      diff_s3_vs_s1 <= 0                                      ~ "No Increase (≤ 0 min)",
+      diff_s3_vs_s1 <= 2                                      ~ "+0.1 to 2 min",
+      diff_s3_vs_s1 <= 5                                      ~ "+2 to 5 min",
+      diff_s3_vs_s1 <= 10                                     ~ "+5 to 10 min",
+      TRUE                                                    ~ "+10+ min"
+    )
+  )
+
+# Palette matching your static rocket theme; only show unreachable tiers if present
+all_tiers <- c(
+  "No Increase (≤ 0 min)"   = "#F0F0F0",
+  "+0.1 to 2 min"           = "#FAD2A8",
+  "+2 to 5 min"             = "#F38F65",
+  "+5 to 10 min"            = "#CB3656",
+  "+10+ min"                = "#6B176E",
+  "Newly Unreachable in S3" = "#220A3D",
+  "Unreachable (S1 & S3)"   = "#8C8C8C"
+)
+
+active_tiers <- names(all_tiers)[
+  names(all_tiers) %in% c(
+    "No Increase (≤ 0 min)", "+0.1 to 2 min", "+2 to 5 min", "+5 to 10 min", "+10+ min"
+  ) | names(all_tiers) %in% unique(delta_wgs84$delta_tier)
+]
+
+delta_wgs84 <- delta_wgs84 |>
+  mutate(delta_tier = factor(delta_tier, levels = active_tiers))
+
+pal_delta <- colorFactor(
+  palette = unname(all_tiers[active_tiers]),
+  domain  = active_tiers,
+  ordered = TRUE
+)
+
+
+# Clean hover labels & click popups (stored directly on delta_wgs84)
+fmt_min <- function(x) ifelse(is.na(x), "Unreachable", paste0(round(x, 1), " min"))
+fmt_delta <- function(x) {
+  ifelse(
+    is.na(x), "Unreachable",
+    ifelse(x > 0, paste0("+", round(x, 1), " min"), paste0(round(x, 1), " min"))
+  )
+}
+
+delta_wgs84 <- delta_wgs84 |>
+  mutate(
+    popup_html = sprintf(
+      "<strong>Tract %s</strong><br/>
+       <strong>S1 Baseline:</strong> %s<br/>
+       <strong>S3 Condition:</strong> %s<br/>
+       <strong>Change (S3 − S1):</strong> %s<br/>
+       <strong>Priority Pop (65+ / Disabled):</strong> %s",
+      GEOID,
+      fmt_min(S1_Baseline),
+      fmt_min(S3_Poor_Sidewalk_Condition),
+      fmt_delta(diff_s3_vs_s1),
+      ifelse(is.na(priority_pop), "N/A", scales::comma(round(priority_pop)))
+    )
+  )
+
+delta_labels <- sprintf(
+  "<strong>Tract %s</strong><br/>Delta (S3 − S1): %s",
+  delta_wgs84$GEOID,
+  fmt_delta(delta_wgs84$diff_s3_vs_s1)
+) |> lapply(htmltools::HTML)
+
+leaflet(width = "100%", height = 550) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(
+    data        = delta_wgs84,
+    fillColor   = ~pal_delta(delta_tier),
+    fillOpacity = 0.82,
+    color       = "#FFFFFF",
+    weight      = 0.8,
+    label       = delta_labels,
+    popup       = ~popup_html,
+    highlightOptions = highlightOptions(
+      weight       = 2.2,
+      color        = "#000000",
+      fillOpacity  = 0.95,
+      bringToFront = FALSE
+    ),
+    group = "Walk Time Penalty (S3 − S1)"
+  ) |>
+  addPolygons(
+    data      = atl_boundary_wgs84,
+    fill      = FALSE,
+    color     = "#2C3E50",
+    weight    = 2,
+    opacity   = 0.85,
+    dashArray = "5, 5",
+    options   = pathOptions(interactive = FALSE),
+    group     = "Atlanta Boundary"
+  ) |>
+  addCircleMarkers(
+    data        = parks_wgs84,
+    radius      = 3,
+    fillColor   = "#2ECC71",
+    color       = "#145A32",
+    weight      = 0.8,
+    fillOpacity = 0.85,
+    popup       = ~paste0("<strong>Park:</strong> ", ifelse(is.na(PARK_NAME), "Unnamed Park", PARK_NAME)),
+    group       = "Park Entrances"
+  ) |>
+  addLayersControl(
+    overlayGroups = c("Walk Time Penalty (S3 − S1)", "Atlanta Boundary", "Park Entrances"),
+    options       = layersControlOptions(collapsed = FALSE)
+  ) |>
+  hideGroup("Park Entrances") |>
+  addLegend(
+    position = "bottomright",
+    pal      = pal_delta,
+    values   = factor(active_tiers, levels = active_tiers),
+    title    = "Added Walk Time<br/>(S3 − S1)",
+    opacity  = 0.92
+  )
+```
+71 out of the 172 tracts saw a delay in their walk time between S1 and S3 with the average time increasing by about a minute and a half, with certain areas seeing significant increases, up to a 76 minute delay. It becomes more clear the areas that suffer from these delays, primarily the northwest side of the city.
+
+
+```{r top10-detour-routes-report, out.width="100%"}
+d <- readRDS("outputs/top10_detour_routes_wgs84.rds")
+
+make_route_popup <- function(df, active_stage) {
+  sprintf(
+    "<strong>%s — %s</strong><br/>
+     <strong>Tract GEOID:</strong> %s<br/>
+     <strong>Before (S1):</strong> %.1f min → %s<br/>
+     <strong>After (S3):</strong> %.1f min → %s<br/>
+     <strong>Net Change:</strong> <span style='color:#C0392B;'><strong>+%.1f min</strong></span>%s",
+    df$rank_label, active_stage,
+    df$GEOID,
+    df$time_s1, df$park_name_s1,
+    df$time_s3, df$park_name_s3,
+    df$diff_min,
+    ifelse(df$park_switched, "<br/><em>Forced switch to a different park entrance</em>", "")
+  )
+}
+
+leaflet(width = "100%", height = 560) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(
+    data = d$boundary, fill = FALSE, color = "#2C3E50",
+    weight = 2, opacity = 0.8, dashArray = "5, 5",
+    options = pathOptions(interactive = FALSE), group = "Atlanta Boundary"
+  ) |>
+  addPolygons(
+    data = d$polys, fillColor = "#E63946", fillOpacity = 0.12,
+    color = "#E63946", weight = 1.2, dashArray = "4, 4",
+    popup = make_route_popup(d$polys, "Affected Census Tract"),
+    highlightOptions = highlightOptions(weight = 2.2, fillOpacity = 0.28, bringToFront = FALSE),
+    group = "Affected Tracts"
+  ) |>
+  addPolylines(
+    data = d$routes_s3, color = "#E63946", weight = 6, opacity = 0.85,
+    popup = make_route_popup(d$routes_s3, "After (S3 Detour)"),
+    group = "After: S3 Route (Detour)"
+  ) |>
+  addPolylines(
+    data = d$routes_s1, color = "#00BFC4", weight = 3.5, opacity = 0.95, dashArray = "6, 5",
+    popup = make_route_popup(d$routes_s1, "Before (S1 Ideal)"),
+    group = "Before: S1 Route (Ideal)"
+  ) |>
+  addCircleMarkers(
+    data = d$origins, radius = 5.5, fillColor = "#FFFFFF", color = "#2C3E50",
+    weight = 2.5, fillOpacity = 1,
+    popup = make_route_popup(d$origins, "Tract Origin"),
+    group = "Endpoints"
+  ) |>
+  addCircleMarkers(
+    data = d$parks, radius = 6.5, fillColor = "#2ECC71", color = "#145A32",
+    weight = 2, fillOpacity = 1,
+    popup = ~paste0("<strong>Park:</strong> ", PARK_NAME, "<br/><strong>Role:</strong> ", role),
+    group = "Endpoints"
+  ) |>
+  addLayersControl(
+    overlayGroups = c("After: S3 Route (Detour)", "Before: S1 Route (Ideal)", "Endpoints", "Affected Tracts", "Atlanta Boundary"),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors   = c("#00BFC4", "#E63946", "#FFFFFF", "#2ECC71", "#2C3E50"),
+    labels   = c("Before: S1 Ideal Route (dashed)", "After: S3 Detour Route (solid)", "Tract Centroid (Origin)", "Park Entrance (Destination)", "Atlanta City Boundary"),
+    title    = "Top 10 Biggest Delays (S1 → S3)",
+    opacity  = 0.92
+  )
+```
+
+These are the ten routes that have the highest delays, and the previous and new routes that have to be taken due to the lack of quality sidewalks. Some of these new routes are complete roundabout ways to get to the parks, adding minutes or even hours to one's journey. 
+
+### Target Population
+
+As mentioned earlier the target population was people 65 years and older or those who are disabled. These were the priority population because any hazards the sidewalks may cause could negatively impact or even harm these individuals, more so than the rest of the city's population. The non-priority population average delay sat at 1.53 minutes while the priority population's delay was 1.21 minutes, even if the baseline for priority population was marginally slower.
+
+![Priority Populations Time Delays](FinalProject/priority_pop_equity_scatterplots.png)
+It appears for our priority population there was an average of a 1 minute 13 second delay between S1 and S3. Looking solely at older adults (65+) the delta shrinks to about 45 seconds. For disabled residents, the delta is 90 seconds between the two networks. There was no significance between the change in walking time and the percentage of our priority pop, as there is no evidence that elderly or disabled people have a harder time reaching a park.
+
+### What can Atlanta Do?
+
+With this information there are a couple of things the City of Atlanta can do. A quadrant analysis was done to figure out which areas are in need of help.
+![Quadrant Analysis of Atlanta](FinalProject/priority_pop_equity_hotspots.png)
+Areas in red should be Atlanta's first priority, fixing areas that are frequented by the disabled and elderly people alike and that suffer from delays due to the sidewalk network's condition. Orange areas should then follow, where sidewalk delays are frequent. Blue and gray areas mean that there are not significant delays, but it does not mean everyone can access parks. Since centroids were used, there may be parts of each tract that cannot access parks, but that is outside the scope of this study.
+
+```{r interactive-top-genpop-sidewalks, out.width="100%"}
+# Load lightweight pre-computed files (already in WGS84)
+top_genpop_wgs84 <- readRDS("outputs/top_genpop_sidewalks_wgs84.rds") |>
+  st_cast("MULTILINESTRING")
+
+atl_boundary_wgs84 <- readRDS("data/atlanta_boundary_26916.rds") |>
+  st_as_sf() |>
+  st_transform(4326)
+
+parks_wgs84 <- readRDS("outputs/park_entrances_network_wgs84.rds")
+if (!"PARK_NAME" %in% names(parks_wgs84) && "park_name" %in% names(parks_wgs84)) {
+  parks_wgs84 <- parks_wgs84 |> rename(PARK_NAME = park_name)
+}
+
+# Match the static map palette explicitly
+action_levels <- c("Create (No Sidewalk)", "Repair (Poor / Very Poor)")
+action_pal <- colorFactor(
+  palette = c("#B2182B", "#F77F00"),
+  domain  = action_levels
+)
+
+# Build clean hover labels & click popups
+top_genpop_wgs84 <- top_genpop_wgs84 |>
+  mutate(
+    unreach_line = ifelse(
+      unreach_total_unlocked > 0,
+      paste0("<br/><strong>Newly Unreachable Residents Unlocked:</strong> ", scales::comma(unreach_total_unlocked)),
+      ""
+    ),
+    popup_html = sprintf(
+      "<strong>Rank #%d — %s</strong><br/>
+       <strong>Sidewalk ID:</strong> %s<br/>
+       <strong>Road Type:</strong> %s | <strong>SWCI Rating:</strong> %s<br/>
+       <strong>Length:</strong> %s ft (%.1f m)<br/>
+       <strong>Residents Impacted:</strong> %s%s<br/>
+       <strong>Total Person-Min Saved:</strong> %s<br/>
+       <strong>Efficiency (per 100m):</strong> %s person-min",
+      genpop_rank,
+      action_needed,
+      project_id,
+      coalesce(as.character(road_type), "Unknown"),
+      coalesce(as.character(swci_rating), "N/A"),
+      scales::comma(length_ft),
+      length_m,
+      scales::comma(total_pop_impacted),
+      unreach_line,
+      scales::comma(total_person_min_saved),
+      scales::comma(impact_per_100m)
+    )
+  )
+
+hover_labels <- sprintf(
+  "<strong>Rank #%d (%s)</strong><br/>%s person-min saved",
+  top_genpop_wgs84$genpop_rank,
+  top_genpop_wgs84$action_needed,
+  scales::comma(top_genpop_wgs84$total_person_min_saved)
+) |> lapply(htmltools::HTML)
+
+leaflet(width = "100%", height = 560) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(
+    data      = atl_boundary_wgs84,
+    fill      = FALSE,
+    color     = "#2C3E50",
+    weight    = 2,
+    opacity   = 0.8,
+    dashArray = "5, 5",
+    options   = pathOptions(interactive = FALSE),
+    group     = "Atlanta Boundary"
+  ) |>
+  addPolylines(
+    data        = top_genpop_wgs84,
+    color       = ~action_pal(action_needed),
+    weight      = 4.5,
+    opacity     = 0.92,
+    label       = hover_labels,
+    popup       = ~popup_html,
+    highlightOptions = highlightOptions(
+      weight       = 7,
+      opacity      = 1,
+      bringToFront = FALSE
+    ),
+    group = "Top 100 Priority Sidewalks"
+  ) |>
+  addCircleMarkers(
+    data        = parks_wgs84,
+    radius      = 3,
+    fillColor   = "#2ECC71",
+    color       = "#145A32",
+    weight      = 0.8,
+    fillOpacity = 0.85,
+    popup       = ~paste0("<strong>Park:</strong> ", ifelse(is.na(PARK_NAME), "Unnamed Park", PARK_NAME)),
+    group       = "Park Entrances"
+  ) |>
+  addLayersControl(
+    overlayGroups = c("Top 100 Priority Sidewalks", "Park Entrances", "Atlanta Boundary"),
+    options       = layersControlOptions(collapsed = FALSE)
+  ) |>
+  hideGroup("Park Entrances") |>
+  addLegend(
+    position = "bottomright",
+    pal      = action_pal,
+    values   = action_levels,
+    title    = "Recommended Action",
+    opacity  = 0.95
+  )
+```
+To pinpoint the sidewalks that should be highest priority, the graphic above shows the top 100 sidewalks that need to be built or repaired. The city should focus on sidewalk repair primarily, scattered somewhat evenly through the city. In the westside peripheral of the city there are a few key areas that adding sidewalks would also help save time as well. Focusing on the priority pop, the same map was created and it was found that 86/100 of the sidewalk segments would benefit the priority pop as well as the general population, highlighting issues that seniors and disabled face, the general population also faces.
+
+```{r top10-sidewalks-table}
+top10_sv <- readr::read_csv(
+  "outputs/top10_sidewalks_streetview.csv",
+  col_types = cols(
+    project_id  = col_character(),
+    tract_geoid = col_character()
+  ),
+  show_col_types = FALSE
+)
+
+if (!is.element("road_name", names(top10_sv))) {
+  top10_sv$road_name <- NA_character_
+}
+
+top10_display <- top10_sv |>
+  mutate(
+    road_name        = coalesce(road_name, "Unnamed Road"),
+    highway          = tools::toTitleCase(gsub("_", " ", coalesce(highway, "Unknown"))),
+    person_min_saved = scales::comma(round(person_min_saved)),
+    street_view      = sprintf(
+      '<img src="%s" width="240" style="border-radius:4px; border:1px solid #ddd; display:block; margin:auto;" alt="Sidewalk %s">',
+      img_path, project_id
+    )
+  ) |>
+  select(
+    `Road Name`            = road_name,
+    Rank                   = rank,
+    `Sidewalk ID`          = project_id,
+    `Census Tract`         = tract_geoid,
+    `Action Needed`        = action_needed,
+    `Road Type`                  = highway,
+    `People-Minutes Saved` = person_min_saved,
+    `Google Street View`   = street_view
+  )
+
+knitr::kable(
+  top10_display,
+  format     = "html",
+  escape     = FALSE,
+  align      = c("l", "c", "l", "l", "l", "l", "r", "c"),
+  table.attr = 'class="table table-striped table-hover" style="width:100%;"',
+  caption    = "Top 25 Priority Sidewalk Segments Recommended for Construction or Repair"
+)
+```
+Finally, the top 25 places that the City of Atlanta should prioritize, what roads these sidewalks are on and an accompanying image to display the current condition of the roadside.
+
+
+
+# Limitations
+
+This study used the centroid of each census tract as the starting point for our analysis. People living in the same census tract may have different walking experiences depending on where they live. For example, residents who live closer to a park may spend less time walking there than those who live farther away. Using a single starting point to represent an entire census tract may overlook these differences.
+
+Although the centroid of each census tract remained fixed, the actual starting point on the network could change across the three scenarios. When sidewalk segments were removed, the model selected the nearest available node, which could be closer to the park. This may explain why walking time decreased in some areas after sidewalk segments were removed. The differences in walking time may reflect changes in both the sidewalk network and the starting points.
+
+The study assumed that everyone walks at the same speed of 4.8 km/h without considering differences in age, physical condition, or walking ability. This was done to be able to compare the 3 networks.  Walking the same distance may take more time and require more physical effort for older adults and people with limited mobility.
+
+The boundaries of the network could be seen as a limitation as well. Since the network was strictly within the city limits, some routes were configured in such as way that they would be routed in a weird way just to stay within city limits, while the fastest way would have been out of city limits and back in. This can be seen somewhat clearly with the southwestern side of the city, where the city limits become jagged and cut in and out frequently.
+
+Using parks as the proxy comes with limits as well. Parks are just one of many places people go visit, and using other locations such as grocery stores or schools, would also be solid options but also come with limitations as well.
+
+The accuracy of our results depends on the quality and completeness of the available data. Some sidewalk information may be missing or outdated. Certain connections in the pedestrian network were also based on assumptions and may differ from actual conditions. An unreachable park in the model does not necessarily mean that residents cannot walk there in real life.
+
+# Future Work
+
+Future research could use census blocks instead of census tracts to better reflect where residents live. The study could also extend the population-weighted analysis to the block level. Blocks with more residents would carry greater weight when calculating average walking time. This could provide a more accurate picture of overall park accessibility.
+
+Street-level blocks results could help us identify smaller areas where residents have difficulty walking to parks. By combining these results with available demographic data, it could become possible to examine whether these areas also have a higher proportion of older adults and people with disabilities. Using different walking speeds for different groups could further help us understand how the same sidewalk conditions affect people with different mobility needs.
+
+Another approach would be to randomly select multiple starting points in residential areas within each census tract and calculate the average walking time to nearby parks. This would allow us to compare walking times across different locations within the same tract and reduce the influence of a single starting point (such as the centroid approach) on the results.
+
+ 
+
+# Conclusion
+
+Our results show that both sidewalk availability and condition can affect walking access to parks in Atlanta. The average modeled walking time increased from 10.58 minutes in Scenario 1 to 11.08 minutes in Scenario 2 and 12.06 minutes in Scenario 3. Although the number of census tracts with reachable parks remained the same, residents in some areas may need to walk longer distances to reach a park. A park may be close to where people live, but that does not necessarily mean it is easy to walk there.
+
+The increase in walking time from Scenario 2 to Scenario 3 was almost twice the increase from Scenario 1 to Scenario 2. This suggests that maintaining existing sidewalks may be as important as building new ones when improving walking access to parks.
+
+The effects of missing and poorly maintained sidewalks varied across neighborhoods. Of the 172 census tracts, 71 experienced an increase in modeled walking time from Scenario 1 to Scenario 3. While the average increase was nearly 1.5 minutes, the median change was zero. These results suggest that the citywide average may overlook larger walking delays in some neighborhoods.
+
+Our equity analysis showed that the priority population already had a longer average walking time under the baseline scenario. However, their average increase in walking time was smaller than that of the non-priority population (1.21 minutes compared to 1.53 minutes). This suggests that existing differences in park accessibility may also be related to other factors, such as park locations and street connectivity.
+
+We also found that older adults and people with disabilities generally had longer estimated walking times than the non-priority population. Although we did not find a strong relationship between the proportion of these groups and additional walking time, the same walking distance may require more time and physical effort for people with limited mobility. This is an important consideration when evaluating park accessibility.
+
+Of the top 100 sidewalk improvement projects identified for the general population, 86 were also among the top 100 projects for the priority population. This suggests that many sidewalk improvements could benefit both groups. The differences between the two rankings also highlight the value of considering the needs of specific populations when deciding which sidewalks to improve first.
+
+Our findings could help city planners identify areas where sidewalk construction and maintenance deserve further investigation. When planning for park accessibility, it is important to consider both where parks are located and how residents can reach them on foot.

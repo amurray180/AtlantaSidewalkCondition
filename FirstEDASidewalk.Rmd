@@ -1,0 +1,103 @@
+---
+title: "FirstEDASidewalk"
+author: "Aidan Murray"
+date: "2026-10-11"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(tidyverse)
+```
+
+```{r}
+sidewalks = read_csv("data/AtlantaSidewalks.csv")
+```
+```{r}
+sidewalks
+```
+```{r}
+glimpse(sidewalks)
+```
+```{r}
+sidewalks |> group_by(SWCIRating) |> summarise(n = n())
+```
+```{r}
+cat("Percent Scores NA: ", 443/35339  * 100)
+```
+```{r}
+library(sf)
+library(dplyr)
+library(httr)
+library(jsonlite)
+
+base_url <- "https://services5.arcgis.com/buITjRsK0rZsAXbQ/ArcGIS/rest/services/Atlanta_Sidewalks/FeatureServer/0"
+
+# 1. Fetch all Object IDs in the dataset
+message("Querying record IDs from City of Atlanta service...")
+id_resp <- GET(paste0(base_url, "/query?where=1%3D1&returnIdsOnly=true&f=json"))
+all_ids <- fromJSON(content(id_resp, as = "text", encoding = "UTF-8"))$objectIds
+
+total_records <- length(all_ids)
+message("Total records found on server: ", total_records)
+
+# 2. Paginate in chunks of 2,000 records
+batch_size <- 2000
+batches <- split(all_ids, ceiling(seq_along(all_ids) / batch_size))
+sf_list <- list()
+
+message("Downloading spatial geometries...")
+for (i in seq_along(batches)) {
+  id_chunk <- paste(batches[[i]], collapse = ",")
+  query_url <- paste0(
+    base_url, 
+    "/query?objectIds=", id_chunk, 
+    "&outFields=*&returnGeometry=true&f=geojson"
+  )
+  
+  sf_list[[i]] <- st_read(query_url, quiet = TRUE)
+  message(sprintf("Fetched chunk %d of %d (%.1f%% complete)", 
+                  i, length(batches), (i / length(batches)) * 100))
+}
+
+# 3. Combine into a single sf dataframe
+sidewalks_sf <- do.call(rbind, sf_list)
+message("Finished. Total rows loaded: ", nrow(sidewalks_sf))
+
+# 4. Save to a local GeoPackage on your Mac so you never have to download it again
+st_write(sidewalks_sf, "atlanta_sidewalks_full.gpkg", delete_dsn = TRUE)
+```
+```{r}
+st_write(sidewalks_sf, "atlanta_sidewalks.gpkg", delete_dsn = TRUE)
+```
+```{r}
+library(sf)
+library(dplyr)
+library(tmap)
+
+# 1. Read the saved GeoPackage
+sidewalks_sf <- st_read("atlanta_sidewalks.gpkg")
+
+# 2. Set factor levels for clean legend ordering
+rating_order <- c("No Sidewalk", "Very Poor", "Poor", "Marginal", "Fair", "Good", "Very Good", "Excellent")
+palette_colors <- c("#555555", "#d73027", "#f46d43", "#fdae61", "#fee08b", "#a6d96a", "#66bd63", "#1a9850")
+
+#sidewalks_plot_data <- sidewalks_sf %>%
+#  filter(!is.na(SWCIRating)) %>%
+#  mutate(SWCIRating = factor(SWCIRating, levels = rating_order))
+
+# 3. Interactive Leaflet map (pan, zoom, click features)
+tmap_mode("view")
+
+tm_shape(sidewalks_sf) +
+  tm_lines(
+    #col = "SWCIRating",
+    #palette = palette_colors,
+    lwd = 2,
+    popup.vars = c("StreetName")
+  )
+```
+

@@ -1,0 +1,260 @@
+---
+title: "Population-Weighted Tract Centroid Mapping"
+author: "Aidan Murray"
+date: "2026-12-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(tidycensus)
+library(tigris)
+library(sf)
+library(sfnetworks)
+library(tidygraph)
+library(leaflet)
+
+options(tigris_use_cache = TRUE)
+if (Sys.getenv("CENSUS_API_KEY") != "") {
+  census_api_key(Sys.getenv("CENSUS_API_KEY"))
+}
+
+local_crs <- 26916                              # UTM 16N, NAD83 meters (matches network)
+counties  <- c("Fulton", "DeKalb", "Clayton")   # Atlanta spans all three
+
+# Load team's Atlanta boundary if available; otherwise pull from tigris
+atl_boundary <- if (file.exists("data/atlanta_boundary_26916.rds")) {
+  readRDS("data/atlanta_boundary_26916.rds") |> st_as_sf() |> st_transform(local_crs)
+} else if (file.exists("atlanta_boundary_26916.rds")) {
+  readRDS("atlanta_boundary_26916.rds") |> st_as_sf() |> st_transform(local_crs)
+} else {
+  places(state = "GA") |>
+    filter(NAME == "Atlanta") |>
+    st_transform(local_crs)
+}
+```
+
+```{r tract-demographics-and-priority-pop}
+# ==========================================
+# 1. TRACT-LEVEL PRIORITY POPULATION (2024 ACS 5-YEAR)
+# ==========================================
+# Because we are working at the tract level, we pull B18101 directly—no block disaggregation needed.
+age_groups <- c("u5", "5_17", "18_34", "35_64", "65_74", "75p")
+
+acs_lookup <- tibble(
+  variable  = sprintf(
+    "B18101_%03d",
+    c(3,  6,  9, 12, 15, 18,   4,  7, 10, 13, 16, 19,   # male: total, disabled
+      22, 25, 28, 31, 34, 37,  23, 26, 29, 32, 35, 38)  # female: total, disabled
+  ),
+  sex       = rep(c("M", "F"), each = 12),
+  type      = rep(rep(c("total", "dis"), each = 6), 2),
+  age_group = rep(age_groups, 4)
+)
+
+dis_acs <- get_acs(
+  geography = "tract",
+  state     = "GA",
+  county    = counties,
+  variables = acs_lookup$variable,
+  year      = 2024,
+  survey    = "acs5"
+) |>
+  left_join(acs_lookup, by = "variable") |>
+  select(GEOID, sex, age_group, type, estimate) |>
+  pivot_wider(names_from = type, values_from = estimate)
+
+tract_dis <- dis_acs |>
+  mutate(senior = age_group %in% c("65_74", "75p")) |>
+  group_by(GEOID) |>
+  summarise(
+    pop65       = sum(total[senior], na.rm = TRUE),
+    dis_total   = sum(dis, na.rm = TRUE),
+    dis_under65 = sum(dis[!senior], na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  # "disabled and/or senior" without double counting
+  mutate(priority_pop = pop65 + dis_under65)
+
+# Pull tract polygons + total population, clipped to Atlanta using interior points
+tracts <- get_acs(
+  geography = "tract",
+  state     = "GA",
+  county    = counties,
+  variables = c(total_pop = "B01003_001"),
+  year      = 2024,
+  survey    = "acs5",
+  geometry  = TRUE,
+  output    = "wide"
+) |>
+  st_transform(local_crs) |>
+  rename(total_pop = total_popE) |>
+  select(GEOID, total_pop, geometry) |>
+  filter(total_pop > 0) |>
+  filter(lengths(st_within(st_point_on_surface(geometry), atl_boundary)) > 0) |>
+  left_join(tract_dis, by = "GEOID")
+
+cat("Populated Atlanta census tracts:", nrow(tracts), "\n")
+```
+
+```{r building-weighted-tract-centroids}
+# ==========================================
+# 2. BUILDING-WEIGHTED TRACT CENTROIDS (GEOFABRIK OSM)
+# ==========================================
+res_types <- c(
+  "house", "residential", "apartments", "detached",
+  "semidetached_house", "terrace", "bungalow", "dormitory"
+)
+
+# Unzip buildings layer only if not already extracted
+bldg_shp <- "geofabrik_ga/gis_osm_buildings_a_free_1.shp"
+if (!file.exists(bldg_shp)) {
+  unzip(
+    "georgia-261130-free.shp.zip",
+    files = paste0("gis_osm_buildings_a_free_1.", c("shp", "shx", "dbf", "prj", "cpg")),
+    exdir = "geofabrik_ga"
+  )
+}
+
+# Read only buildings inside Atlanta's bounding box
+atl_bbox_wkt <- atl_boundary |>
+  st_transform(4326) |>
+  st_bbox() |>
+  st_as_sfc() |>
+  st_as_text()
+
+osm_bldg_all <- st_read("data/georgia-261130-free.shp/gis_osm_buildings_a_free_1.shp", wkt_filter = atl_bbox_wkt, quiet = TRUE)
+
+# Plain "building=yes" shows up as NA type in Geofabrik extracts
+bldg <- osm_bldg_all |>
+  filter(is.na(type) | type %in% res_types) |>
+  select(osm_id, type) |>
+  st_make_valid() |>
+  st_transform(local_crs) |>
+  mutate(area = as.numeric(st_area(geometry))) |>
+  filter(area > 30) |>                        # drop sheds/garages
+  st_point_on_surface() |>
+  st_join(tracts |> select(GEOID), join = st_within) |>
+  filter(!is.na(GEOID))
+
+cat("Residential buildings matched to Atlanta tracts:", nrow(bldg), "\n")
+
+# Area-weighted center of residential buildings in each tract
+xy <- st_coordinates(bldg)
+
+pw_centroids <- bldg |>
+  st_drop_geometry() |>
+  mutate(x = xy[, 1], y = xy[, 2]) |>
+  group_by(GEOID) |>
+  summarise(
+    x      = weighted.mean(x, area),
+    y      = weighted.mean(y, area),
+    n_bldg = n(),
+    .groups = "drop"
+  ) |>
+  st_as_sf(coords = c("x", "y"), crs = local_crs)
+
+# Final tract origin points: building-weighted center if available, else point_on_surface
+tract_pts <- tracts |>
+  st_point_on_surface() |>
+  mutate(origin_type = "point_on_surface")
+
+has_bldg <- tract_pts$GEOID %in% pw_centroids$GEOID
+st_geometry(tract_pts)[has_bldg] <-
+  st_geometry(pw_centroids)[match(tract_pts$GEOID[has_bldg], pw_centroids$GEOID)]
+tract_pts$origin_type[has_bldg] <- "pop_weighted"
+
+table(tract_pts$origin_type)
+```
+
+```{r snap-to-network-and-export}
+# ==========================================
+# 3. SNAP TRACT ORIGINS TO SIDEWALK NETWORK & EXPORT
+# ==========================================
+net_path <- if (file.exists("outputs/atlanta_integrated_network_true_ped.rds")) {
+  "outputs/atlanta_integrated_network_true_ped.rds"
+} else {
+  "atlanta_network_scenario_base_v1.rds"
+}
+
+net <- readRDS(net_path) |> st_transform(local_crs)
+
+nodes <- net |> activate("nodes") |> st_as_sf()
+idx   <- st_nearest_feature(tract_pts, nodes)
+
+tract_pts <- tract_pts |>
+  mutate(
+    node_id     = idx,
+    snap_dist_m = as.numeric(st_distance(geometry, nodes[idx, ], by_element = TRUE))
+  )
+
+cat("Total tract origins:", nrow(tract_pts), "\n")
+summary(tract_pts$snap_dist_m)
+cat("Tracts > 200m from nearest node:", sum(tract_pts$snap_dist_m > 200), "\n")
+
+tract_pts |>
+  st_drop_geometry() |>
+  summarise(
+    pop_far = sum(total_pop[snap_dist_m > 200], na.rm = TRUE),
+    pct_far = round(100 * pop_far / sum(total_pop, na.rm = TRUE), 2)
+  )
+
+dir.create("data", showWarnings = FALSE)
+saveRDS(tract_pts, "data/tract_origins_v1.rds")
+cat("Saved tract origins to: data/tract_origins_v1.rds\n")
+```
+
+```{r qa-leaflet-map}
+# ==========================================
+# 4. QA MAP: TRACT ORIGIN POINTS OVER SATELLITE IMAGERY
+# ==========================================
+pts_ll      <- st_transform(tract_pts, 4326)
+tracts_ll   <- st_transform(tracts, 4326)
+boundary_ll <- st_transform(atl_boundary, 4326)
+
+pal <- colorFactor(
+  palette = c("cyan", "red"),
+  levels  = c("pop_weighted", "point_on_surface")
+)
+
+leaflet() |>
+  addProviderTiles("Esri.WorldImagery", group = "Satellite") |>
+  addProviderTiles("OpenStreetMap",     group = "Streets") |>
+  addProviderTiles("CartoDB.Positron",  group = "Light") |>
+  addPolylines(
+    data = boundary_ll, color = "yellow", weight = 2,
+    group = "City boundary"
+  ) |>
+  addPolygons(
+    data = tracts_ll, color = "white", weight = 0.8,
+    fill = FALSE, group = "Tract outlines"
+  ) |>
+  addCircleMarkers(
+    data = pts_ll,
+    radius = 4, stroke = TRUE, color = "#000000", weight = 0.8, fillOpacity = 0.9,
+    fillColor = ~pal(origin_type),
+    popup = ~paste0(
+      "<b>Tract GEOID:</b> ", GEOID,
+      "<br><b>Origin type:</b> ", origin_type,
+      "<br><b>Population:</b> ", scales::comma(total_pop),
+      "<br><b>65+:</b> ", scales::comma(round(pop65)),
+      "<br><b>Disabled (est.):</b> ", scales::comma(round(dis_total)),
+      "<br><b>Priority pop:</b> ", scales::comma(round(priority_pop)),
+      "<br><b>Snap distance:</b> ", round(snap_dist_m), " m"
+    ),
+    group = "Origins"
+  ) |>
+  addLegend(
+    position = "bottomright", pal = pal, values = pts_ll$origin_type,
+    title = "Origin type", group = "Origins"
+  ) |>
+  addLayersControl(
+    baseGroups    = c("Satellite", "Streets", "Light"),
+    overlayGroups = c("Origins", "Tract outlines", "City boundary"),
+    options = layersControlOptions(collapsed = FALSE)
+  )
+```
+
+

@@ -1,0 +1,452 @@
+---
+title: "Atlanta Sidewalk Equity, Statistical Testing & Priority Corridor Ranking (20-Point Model)"
+author: "Aidan Murray"
+date: "2026-12-07"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 10, fig.height = 6)
+
+library(tidyverse)
+library(sf)
+library(sfnetworks)
+library(tidygraph)
+library(igraph)
+library(patchwork)
+library(scales)
+
+dir.create("outputs", showWarnings = FALSE)
+
+local_crs      <- 26916
+walk_speed_mps <- 1.2
+```
+
+# 1. Load 20-Point Routing Outputs, Tracts & Network
+
+```{r load-data}
+tracts_sf          <- readRDS("outputs/atlanta_tracts_2024_corrected.rds")
+sampled_origins    <- readRDS("outputs/sampled_20pt_origins.rds")
+sampled_results    <- readRDS("outputs/sampled_20pt_routing_results.rds")
+all_scenarios      <- readRDS("outputs/tract_summary_20pt.rds")
+net_s1             <- readRDS("outputs/atlanta_integrated_network_true_ped.rds") |>
+  st_transform(local_crs)
+```
+
+# 2. Five-Number Summaries Across Scenarios (S1, S2, S3)
+
+```{r five-number-scenarios}
+# A. Tract-level (rolled up from 20 sampled buildings per tract)
+five_num_tracts <- all_scenarios |>
+  group_by(scenario) |>
+  summarise(
+    n_tracts    = n(),
+    n_reachable = sum(!is.na(walk_time_min)),
+    n_full_loss = sum(is.na(walk_time_min)),
+    min_min     = round(min(walk_time_min, na.rm = TRUE), 2),
+    q1_min      = round(as.numeric(quantile(walk_time_min, 0.25, na.rm = TRUE)), 2),
+    median_min  = round(median(walk_time_min, na.rm = TRUE), 2),
+    q3_min      = round(as.numeric(quantile(walk_time_min, 0.75, na.rm = TRUE)), 2),
+    max_min     = round(max(walk_time_min, na.rm = TRUE), 2),
+    mean_min    = round(mean(walk_time_min, na.rm = TRUE), 2),
+    sd_min      = round(sd(walk_time_min, na.rm = TRUE), 2),
+    .groups     = "drop"
+  )
+
+write.csv(five_num_tracts, "outputs/scenario_five_number_summary_20pt_tracts.csv", row.names = FALSE)
+knitr::kable(five_num_tracts, caption = "5-Number Summary of Tract Mean Walk Time (Min) Across Scenarios")
+
+# B. Point-level (all ~3,400 sampled residential building origins)
+five_num_pts <- sampled_results |>
+  group_by(scenario) |>
+  summarise(
+    n_pts       = n(),
+    n_reachable = sum(!is.na(walk_time_min)),
+    n_unreach   = sum(is.na(walk_time_min)),
+    pct_unreach = round(100 * mean(is.na(walk_time_min)), 2),
+    min_min     = round(min(walk_time_min, na.rm = TRUE), 2),
+    q1_min      = round(as.numeric(quantile(walk_time_min, 0.25, na.rm = TRUE)), 2),
+    median_min  = round(median(walk_time_min, na.rm = TRUE), 2),
+    q3_min      = round(as.numeric(quantile(walk_time_min, 0.75, na.rm = TRUE)), 2),
+    max_min     = round(max(walk_time_min, na.rm = TRUE), 2),
+    mean_min    = round(mean(walk_time_min, na.rm = TRUE), 2),
+    .groups     = "drop"
+  )
+
+write.csv(five_num_pts, "outputs/scenario_five_number_summary_20pt_points.csv", row.names = FALSE)
+knitr::kable(five_num_pts, caption = "5-Number Summary of Point-Level Walk Time (Min) Across Scenarios")
+
+# Boxplot comparison
+p_box <- ggplot(all_scenarios |> filter(!is.na(walk_time_min)),
+                aes(x = scenario, y = walk_time_min, fill = scenario)) +
+  geom_boxplot(alpha = 0.85, outlier.alpha = 0.4, show.legend = FALSE) +
+  scale_fill_manual(values = c("#2C3E50", "#008080", "#D95F02")) +
+  labs(
+    title    = "Tract Walk Time to Nearest Park by Scenario (20-Point Residential Sample)",
+    x        = NULL,
+    y        = "Mean Walk Time (min)"
+  ) +
+  theme_minimal()
+
+ggsave("outputs/scenario_walktime_boxplot_20pt.png", p_box, width = 8, height = 5, dpi = 300)
+p_box
+```
+
+# 3. Build Tract-Level Wide Table (`prio_df`) & Demographic 5-Number Summary
+
+```{r build-prio-df}
+prio_df <- all_scenarios |>
+  select(GEOID, scenario, walk_time_min, pct_unreach, unreach_total_pop, unreach_priority_pop,
+         total_pop, pop65, dis_total, priority_pop, pct_65plus, pct_disabled, pct_priority) |>
+  pivot_wider(
+    names_from  = scenario,
+    values_from = c(walk_time_min, pct_unreach, unreach_total_pop, unreach_priority_pop)
+  ) |>
+  rename(
+    S1_Baseline                = walk_time_min_S1_Baseline,
+    S2_No_Sidewalk_Non_Res     = walk_time_min_S2_No_Sidewalk_Non_Res,
+    S3_Poor_Sidewalk_Condition = walk_time_min_S3_Poor_Sidewalk_Condition
+  ) |>
+  mutate(
+    diff_s2_vs_s1       = S2_No_Sidewalk_Non_Res     - S1_Baseline,
+    diff_s3_vs_s1       = S3_Poor_Sidewalk_Condition - S1_Baseline,
+    added_unreach_pct   = pct_unreach_S3_Poor_Sidewalk_Condition - pct_unreach_S1_Baseline,
+    added_unreach_pop   = unreach_total_pop_S3_Poor_Sidewalk_Condition - unreach_total_pop_S1_Baseline,
+    added_unreach_prio  = unreach_priority_pop_S3_Poor_Sidewalk_Condition - unreach_priority_pop_S1_Baseline
+  )
+
+# 5-Number Summary of Tract-Level Demographic Shares (%)
+prio_pct_summary <- prio_df |>
+  select(
+    `Seniors 65+ (%)`             = pct_65plus,
+    `Disabled (%)`                = pct_disabled,
+    `Priority 65+ / Disabled (%)` = pct_priority
+  ) |>
+  mutate(across(everything(), ~ .x * 100)) |>
+  pivot_longer(everything(), names_to = "group", values_to = "pct") |>
+  group_by(group) |>
+  summarise(
+    min    = round(min(pct, na.rm = TRUE), 2),
+    q1     = round(as.numeric(quantile(pct, 0.25, na.rm = TRUE)), 2),
+    median = round(median(pct, na.rm = TRUE), 2),
+    q3     = round(as.numeric(quantile(pct, 0.75, na.rm = TRUE)), 2),
+    max    = round(max(pct, na.rm = TRUE), 2),
+    .groups = "drop"
+  )
+
+write.csv(prio_pct_summary, "outputs/priority_pct_five_number_summary.csv", row.names = FALSE)
+knitr::kable(prio_pct_summary, caption = "5-Number Summary of Tract-Level Senior, Disabled, and Priority Shares (%)")
+```
+
+# 4. S1 → S3 Walk-Time Delta & Partial Unreachability Maps
+
+```{r delta-maps}
+tracts_map <- tracts_sf |>
+  select(GEOID, geometry) |>
+  left_join(prio_df, by = "GEOID")
+
+p_delta_map <- ggplot(tracts_map) +
+  geom_sf(aes(fill = diff_s3_vs_s1), color = "white", linewidth = 0.15) +
+  scale_fill_viridis_c(option = "inferno", direction = -1, na.value = "grey80",
+                       name = "Added Walk\nTime (min)") +
+  labs(title = "S3 − S1 Walk Time Penalty (20-Point Tract Mean)") +
+  theme_void()
+
+p_unreach_map <- ggplot(tracts_map) +
+  geom_sf(aes(fill = added_unreach_pct * 100), color = "white", linewidth = 0.15) +
+  scale_fill_viridis_c(option = "magma", direction = -1, na.value = "grey80",
+                       name = "Added Unreach.\nOrigins (%)") +
+  labs(title = "Share of Tract Origins Losing Park Access (S1 → S3)") +
+  theme_void()
+
+p_maps <- p_delta_map + p_unreach_map
+ggsave("outputs/s3_s1_delta_and_unreach_maps_20pt.png", p_maps, width = 12, height = 6, dpi = 300)
+p_maps
+```
+
+# 5. Equity Scatterplots & Hotspot Classification
+
+```{r equity-scatter-hotspots}
+make_scatter <- function(df, y_col, size_col, title_txt, ylab_txt, pt_col) {
+  ggplot(df |> filter(!is.na(diff_s3_vs_s1)),
+         aes(x = diff_s3_vs_s1, y = .data[[y_col]], size = .data[[size_col]])) +
+    geom_point(color = pt_col, alpha = 0.65) +
+    geom_smooth(method = "lm", se = TRUE, color = "#D95F02", linewidth = 0.9, show.legend = FALSE) +
+    scale_y_continuous(labels = percent_format(accuracy = 1)) +
+    scale_size_continuous(range = c(1.5, 6), guide = "none") +
+    labs(title = title_txt, x = "Added Walk Time (S3 − S1, min)", y = ylab_txt) +
+    theme_minimal()
+}
+
+p_sc1 <- make_scatter(prio_df, "pct_priority", "priority_pop", "Penalty vs. Priority Pop Share", "Priority Pop (%)", "#5E3C99")
+p_sc2 <- make_scatter(prio_df, "pct_65plus",   "pop65",        "Penalty vs. Senior (65+) Share", "Seniors 65+ (%)",  "#34495E")
+p_sc3 <- make_scatter(prio_df, "pct_disabled", "dis_total",    "Penalty vs. Disabled Share",     "Disabled (%)",     "#008080")
+
+p_scatter <- (p_sc1 | p_sc2 | p_sc3) +
+  plot_annotation(
+    title    = "Sidewalk Condition Penalty (S3 − S1) vs. Senior & Disability Demographics (20-Point Model)",
+    subtitle = "Point size scaled by group population"
+  )
+
+ggsave("outputs/priority_pop_equity_scatterplots_20pt.png", p_scatter, width = 13, height = 4.5, dpi = 300)
+p_scatter
+
+# Hotspot classification (median cutoffs; swap 0.50 -> 0.75 for top-quartile threshold)
+cutoff_q  <- 0.50
+prio_cut  <- as.numeric(quantile(prio_df$pct_priority, cutoff_q, na.rm = TRUE))
+delta_cut <- as.numeric(quantile(prio_df$diff_s3_vs_s1[prio_df$diff_s3_vs_s1 > 0], cutoff_q, na.rm = TRUE))
+
+tracts_hot <- tracts_map |>
+  mutate(
+    high_prio  = pct_priority >= prio_cut,
+    high_delay = !is.na(diff_s3_vs_s1) & diff_s3_vs_s1 >= delta_cut,
+    lost_acc   = added_unreach_pct >= 0.25 | is.na(S3_Poor_Sidewalk_Condition),
+    hotspot_tier = case_when(
+      high_prio & lost_acc    ~ "Critical: High Priority + Major Access Loss",
+      high_prio & high_delay  ~ "High Priority + High Delay",
+      !high_prio & (lost_acc | high_delay) ~ "Lost Access / High Delay Only",
+      high_prio               ~ "High Priority Only",
+      TRUE                    ~ "Lower Priority & Low Delay"
+    )
+  )
+
+p_hot <- ggplot(tracts_hot) +
+  geom_sf(aes(fill = hotspot_tier), color = "white", linewidth = 0.15) +
+  scale_fill_manual(values = c(
+    "Critical: High Priority + Major Access Loss" = "#B2182B",
+    "High Priority + High Delay"                  = "#EF8A62",
+    "Lost Access / High Delay Only"               = "#FDDBC7",
+    "High Priority Only"                          = "#92C5DE",
+    "Lower Priority & Low Delay"                  = "#E0E0E0"
+  ), name = "Equity Tier") +
+  labs(
+    title    = "Priority Population Equity Hotspots (20-Point Model)",
+    subtitle = paste0("Cutoffs: Priority Pop >= ", round(prio_cut * 100, 1),
+                      "% | S3−S1 Penalty >= ", round(delta_cut, 1), " min")
+  ) +
+  theme_void()
+
+ggsave("outputs/priority_pop_equity_hotspots_20pt.png", p_hot, width = 9, height = 7, dpi = 300)
+p_hot
+```
+
+# 6. Statistical Significance Tests (Welch t-Test, Wilcoxon & Tract-Clustered Bootstrap)
+
+```{r significance-tests}
+test_df <- prio_df |>
+  filter(!is.na(diff_s3_vs_s1)) |>
+  mutate(
+    non_priority_pop = pmax(total_pop - priority_pop, 0),
+    non_65_pop       = pmax(total_pop - pop65, 0),
+    non_dis_pop      = pmax(total_pop - dis_total, 0)
+  )
+
+# TEST 1: Welch t-test & Wilcoxon (High vs. Low Share Tracts)
+run_tract_tests <- function(df, pct_col, label) {
+  med_cut <- median(df[[pct_col]], na.rm = TRUE)
+  high_x  <- df$diff_s3_vs_s1[df[[pct_col]] >= med_cut]
+  low_x   <- df$diff_s3_vs_s1[df[[pct_col]] <  med_cut]
+  
+  tt <- t.test(high_x, low_x, var.equal = FALSE)
+  wt <- wilcox.test(high_x, low_x)
+  
+  tibble(
+    Group            = label,
+    Cutoff_Pct       = round(med_cut * 100, 1),
+    High_Mean_Min    = round(mean(high_x), 2),
+    Low_Mean_Min     = round(mean(low_x), 2),
+    Diff_Min         = round(mean(high_x) - mean(low_x), 2),
+    t_stat           = round(as.numeric(tt$statistic), 3),
+    t_p_value        = round(tt$p.value, 4),
+    Wilcoxon_p_value = round(wt$p.value, 4),
+    Significant_05   = if_else(tt$p.value < 0.05, "Yes", "No")
+  )
+}
+
+tract_ttest_results <- bind_rows(
+  run_tract_tests(test_df, "pct_priority", "Priority Pop (65+ and/or Disabled)"),
+  run_tract_tests(test_df, "pct_65plus",   "Seniors (65+)"),
+  run_tract_tests(test_df, "pct_disabled", "Disabled Residents")
+)
+
+knitr::kable(tract_ttest_results, caption = "Welch t-Test & Wilcoxon: High-Share vs. Low-Share Tracts (S3−S1 Delta)")
+
+# TEST 2: Tract-Clustered Bootstrap (Group Weighted Mean vs. Rest of Gen Pop)
+set.seed(42)
+run_weighted_diff_test <- function(df, grp_col, rest_col, label, B = 5000) {
+  y  <- df$diff_s3_vs_s1
+  w1 <- df[[grp_col]]
+  w0 <- df[[rest_col]]
+  n  <- nrow(df)
+  
+  obs_m1   <- weighted.mean(y, w1)
+  obs_m0   <- weighted.mean(y, w0)
+  obs_diff <- obs_m1 - obs_m0
+  
+  boot_diffs <- replicate(B, {
+    idx <- sample.int(n, n, replace = TRUE)
+    weighted.mean(y[idx], w1[idx]) - weighted.mean(y[idx], w0[idx])
+  })
+  
+  se    <- sd(boot_diffs)
+  z_val <- obs_diff / se
+  p_val <- 2 * pnorm(-abs(z_val))
+  ci    <- quantile(boot_diffs, c(0.025, 0.975))
+  
+  tibble(
+    Comparison     = paste(label, "vs. Rest of Gen Pop"),
+    Group_Wt_Mean  = round(obs_m1, 2),
+    Rest_Wt_Mean   = round(obs_m0, 2),
+    Diff_Min       = round(obs_diff, 2),
+    CI_95_Low      = round(ci[1], 2),
+    CI_95_High     = round(ci[2], 2),
+    p_value        = round(p_val, 4),
+    Significant_05 = if_else(p_val < 0.05, "Yes", "No")
+  )
+}
+
+weighted_test_results <- bind_rows(
+  run_weighted_diff_test(test_df, "priority_pop", "non_priority_pop", "Priority Pop"),
+  run_weighted_diff_test(test_df, "pop65",        "non_65_pop",       "Seniors (65+)"),
+  run_weighted_diff_test(test_df, "dis_total",    "non_dis_pop",      "Disabled")
+)
+
+write.csv(tract_ttest_results,   "outputs/equity_tract_ttest_results_20pt.csv",   row.names = FALSE)
+write.csv(weighted_test_results, "outputs/equity_weighted_diff_results_20pt.csv", row.names = FALSE)
+knitr::kable(weighted_test_results, caption = "Tract-Clustered Bootstrap: Weighted Mean S3−S1 Delta vs. Rest of Gen Pop")
+```
+
+# 7. Disaggregated 20-Point Sidewalk Prioritization (Priority Pop & Gen Pop)
+
+Uses the **disaggregated 20 sampled building origins per tract** (`pt_priority_pop` and `pt_total_pop`) to extract each origin's S1 shortest path to its nearest park. Any `"No Sidewalk"`, `"Poor"`, or `"Very Poor"` edge along that path is credited with the exact fraction of tract residents and walk-time penalty (`delta_pt`) affected when that edge degrades in S3.
+
+```{r section-9-prioritization}
+# Prepare S1 graph and edge metadata
+net_s1_prep <- net_s1 |>
+  activate("edges")
+
+has_sidwalk <- "SidwalkID_" %in% names(as_tibble(net_s1_prep))
+
+net_s1_prep <- net_s1_prep |>
+  mutate(
+    edge_id    = row_number(),
+    length_m   = as.numeric(st_length(geometry)),
+    walk_min   = (length_m / walk_speed_mps) / 60,
+    project_id = if (has_sidwalk) {
+      coalesce(as.character(SidwalkID_), paste0("Edge_", edge_id))
+    } else {
+      paste0("Edge_", edge_id)
+    }
+  )
+
+edge_tbl  <- net_s1_prep |> activate("edges") |> as_tibble()
+edge_cols <- names(edge_tbl)
+cond_col  <- intersect(c("condition_clean", "SWCI_Cat", "swci_cat", "condition", "Condition"), edge_cols)[1]
+road_col  <- intersect(c("road_type", "highway", "fclass", "FunctionalClass"), edge_cols)[1]
+
+g_s1 <- as.igraph(net_s1_prep)
+
+# Pair each sampled point's S1 and S3 walk times
+pt_wide <- sampled_results |>
+  select(pt_id, GEOID, scenario, node_idx, walk_time_min, pt_total_pop, pt_priority_pop) |>
+  pivot_wider(names_from = scenario, values_from = c(walk_time_min, node_idx)) |>
+  mutate(
+    s1_min   = walk_time_min_S1_Baseline,
+    s3_min   = walk_time_min_S3_Poor_Sidewalk_Condition,
+    s1_node  = node_idx_S1_Baseline,
+    lost_s3  = !is.na(s1_min) & is.na(s3_min),
+    # Assign a 30-min penalty proxy for origins that lose access completely in S3
+    delta_pt = case_when(
+      lost_s3                  ~ 30,
+      !is.na(s1_min) & !is.na(s3_min) ~ pmax(s3_min - s1_min, 0),
+      TRUE                     ~ 0
+    )
+  ) |>
+  filter(!is.na(s1_node), delta_pt > 0)
+
+# Identify park destination nodes on S1
+park_pts <- readRDS("data/atlanta_park_entrances_clean_v1.rds") |>
+  st_transform(local_crs)
+
+nodes_s1 <- net_s1_prep |> activate("nodes") |> st_as_sf()
+park_nodes_s1 <- unique(st_nearest_feature(park_pts, nodes_s1))
+
+# Find nearest park node for each penalized origin node on S1
+uniq_pen_nodes <- unique(pt_wide$s1_node)
+dmat_s1 <- igraph::distances(g_s1, v = uniq_pen_nodes, to = park_nodes_s1,
+                             weights = E(g_s1)$walk_min, mode = "all")
+nearest_park_node <- park_nodes_s1[apply(dmat_s1, 1, which.min)]
+orig_to_park <- setNames(nearest_park_node, as.character(uniq_pen_nodes))
+
+# Extract S1 shortest-path edges for each penalized origin
+edge_impacts <- map_dfr(seq_len(nrow(pt_wide)), function(i) {
+  u <- pt_wide$s1_node[i]
+  v <- orig_to_park[[as.character(u)]]
+  sp <- igraph::shortest_paths(g_s1, from = u, to = v, weights = E(g_s1)$walk_min, output = "epath")
+  eids <- as.integer(sp$epath[[1]])
+  if (length(eids) == 0) return(NULL)
+  tibble(
+    edge_id         = eids,
+    pt_total_pop    = pt_wide$pt_total_pop[i],
+    pt_priority_pop = pt_wide$pt_priority_pop[i],
+    delta_pt        = pt_wide$delta_pt[i],
+    lost_s3         = pt_wide$lost_s3[i]
+  )
+})
+
+# Filter to degraded/missing sidewalk edges and rank by project_id
+degraded_vals <- c("No Sidewalk", "Very Poor", "Poor")
+
+ranked_projects <- edge_impacts |>
+  inner_join(
+    edge_tbl |>
+      select(edge_id, project_id, length_m,
+             condition = all_of(cond_col),
+             road_type = all_of(road_col)) |>
+      filter(condition %in% degraded_vals),
+    by = "edge_id"
+  ) |>
+  mutate(
+    action_needed = if_else(condition == "No Sidewalk",
+                            "Create (No Sidewalk)",
+                            "Repair (Poor / Very Poor)")
+  ) |>
+  group_by(project_id, action_needed, condition, road_type) |>
+  summarise(
+    total_length_m           = sum(unique(length_m)),
+    pts_affected             = n(),
+    genpop_affected          = sum(pt_total_pop),
+    genpop_person_min_saved  = sum(pt_total_pop * delta_pt),
+    prio_affected            = sum(pt_priority_pop),
+    prio_person_min_saved    = sum(pt_priority_pop * delta_pt),
+    .groups                  = "drop"
+  ) |>
+  mutate(
+    genpop_impact_per_100m = genpop_person_min_saved / pmax(total_length_m / 100, 0.1),
+    prio_impact_per_100m   = prio_person_min_saved   / pmax(total_length_m / 100, 0.1)
+  )
+
+top100_genpop <- ranked_projects |>
+  arrange(desc(genpop_person_min_saved)) |>
+  mutate(genpop_rank = row_number()) |>
+  slice_head(n = 100)
+
+top100_priority <- ranked_projects |>
+  arrange(desc(prio_person_min_saved)) |>
+  mutate(priority_rank = row_number()) |>
+  slice_head(n = 100)
+
+write.csv(top100_genpop,   "outputs/top_priority_sidewalk_repairs_genpop_20pt.csv",   row.names = FALSE)
+write.csv(top100_priority, "outputs/top_priority_sidewalk_repairs_priority_20pt.csv", row.names = FALSE)
+
+knitr::kable(
+  top100_genpop |> select(genpop_rank, project_id, action_needed, road_type,
+                          total_length_m, genpop_affected, genpop_person_min_saved) |> slice_head(n = 15),
+  digits  = 1,
+  caption = "Top 15 General-Population Priority Sidewalk Projects (20-Point Model)"
+)
+```

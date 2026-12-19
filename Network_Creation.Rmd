@@ -1,0 +1,396 @@
+---
+title: "Network_Creation"
+author: "Aidan Murray"
+date: "2026-11-23"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(units)
+library(sf)
+library(leaflet)
+library(osmdata)
+library(sfnetworks)
+library(tidygraph)
+library(ggplot2)
+library(ragg)
+```
+
+```{r}
+# Disable spherical geometry engine so GEOS uses fast planar C++ spatial trees
+sf_use_s2(FALSE)
+
+# ==========================================
+# 1. LOAD INFRASTRUCTURE & OSM ROADS (EPSG:26916)
+# ==========================================
+sidewalks <- st_read("data/cleaned_sidewalks.geojson", quiet = TRUE) |> 
+  st_transform(26916) |>
+  st_cast("MULTILINESTRING", warn = FALSE) |> 
+  st_cast("LINESTRING", warn = FALSE) |>
+  mutate(type = "sidewalk") |>
+  select(type, geometry)
+
+beltline <- st_read("data/Official_Atlanta_Beltline_Trails.geojson", quiet = TRUE) |> 
+  st_transform(26916) |>
+  filter(status2 %in% c("Completed and Open", "Under Construction")) |> 
+  st_cast("MULTILINESTRING", warn = FALSE) |> 
+  st_cast("LINESTRING", warn = FALSE) |>
+  mutate(type = "beltline") |>
+  select(type, geometry)
+
+if (file.exists("data/osm_vehicular_roads.rds")) {
+  osm_roads <- readRDS("data/osm_vehicular_roads.rds") |> st_transform(26916)
+} else {
+  bbox_wgs84 <- st_bbox(st_transform(sidewalks, 4326))
+  osm_query <- opq(bbox = bbox_wgs84) |>
+    add_osm_feature(key = "highway") |>
+    osmdata_sf()
+  osm_roads <- osm_query$osm_lines |> select(highway) |> st_transform(26916)
+  saveRDS(osm_roads, "data/osm_vehicular_roads.rds")
+}
+
+osm_roads <- osm_roads |>
+  filter(!highway %in% c("footway", "path", "pedestrian", "steps", "cycleway", "service", "track"))
+
+# ==========================================
+# 2. DEDICATED BELTLINE-TO-SIDEWALK INTEGRATION
+# ==========================================
+beltline_zone <- st_buffer(beltline, dist = 25) |> st_union()
+
+near_beltline_idx <- st_intersects(sidewalks, beltline_zone, sparse = FALSE)[, 1]
+sw_near_beltline  <- sidewalks[near_beltline_idx, ]
+sw_far_beltline   <- sidewalks[!near_beltline_idx, ]
+
+# Physically split (node) any sidewalk that directly crosses the Beltline
+crossed_geom <- bind_rows(sw_near_beltline, beltline) |>
+  st_geometry() |>
+  st_union() |>
+  st_cast("MULTILINESTRING", warn = FALSE) |>
+  st_cast("LINESTRING", warn = FALSE)
+
+noded_beltline_area <- st_sf(geometry = crossed_geom, crs = 26916) |>
+  st_join(bind_rows(sw_near_beltline, beltline), join = st_covered_by, largest = TRUE) |>
+  mutate(type = ifelse(is.na(type), "sidewalk", type))
+
+# Build access connectors every ~40m where a sidewalk runs within 20m of the Beltline
+beltline_sample_pts <- beltline |>
+  st_segmentize(dfMaxLength = 40) |>
+  st_cast("POINT", warn = FALSE)
+
+sw_near_union <- st_union(sw_near_beltline)
+access_lines  <- st_nearest_points(beltline_sample_pts, sw_near_union)
+
+beltline_connectors <- st_sf(geometry = access_lines, crs = 26916) |>
+  mutate(gap_m = as.numeric(st_length(geometry))) |>
+  filter(gap_m > 0.1, gap_m <= 20) |>
+  st_join(
+    osm_roads |> filter(highway %in% c("motorway", "trunk", "motorway_link", "trunk_link")),
+    join = st_intersects
+  ) |>
+  filter(is.na(highway)) |>
+  select(geometry) |>
+  mutate(type = "beltline_connector")
+
+# Combine all infrastructure and densify every 6m so all endpoints share exact nodes
+combined_lines <- bind_rows(
+  sw_far_beltline,
+  noded_beltline_area,
+  beltline_connectors
+) |>
+  st_segmentize(dfMaxLength = 6)
+
+net <- as_sfnetwork(combined_lines, directed = FALSE, edges_as_lines = TRUE) |>
+  convert(to_spatial_subdivision, .clean = TRUE)
+
+net_edges <- net |> activate("edges") |> st_as_sf()
+sw_nodes  <- net |> activate("nodes") |> mutate(degree = centrality_degree(), node_id = row_number()) |> st_as_sf()
+endpoints <- sw_nodes |> filter(degree == 1)
+
+# ==========================================
+# 3. STAGE 1: FAST POINT-TO-POINT DEAD-END SNAPPING
+# ==========================================
+nearby_nodes_list <- st_is_within_distance(endpoints, sw_nodes, dist = 30)
+
+snap_pairs <- lapply(seq_along(nearby_nodes_list), function(i) {
+  orig_node_id <- endpoints$node_id[i]
+  cand_node_ids <- nearby_nodes_list[[i]]
+  cand_node_ids <- cand_node_ids[cand_node_ids != orig_node_id]
+  if (length(cand_node_ids) == 0) return(NULL)
+  
+  data.frame(
+    ep_idx = i,
+    orig_node_id = orig_node_id,
+    dest_node_id = cand_node_ids
+  )
+}) |> bind_rows()
+
+orig_coords <- st_coordinates(sw_nodes[snap_pairs$orig_node_id, ])
+dest_coords <- st_coordinates(sw_nodes[snap_pairs$dest_node_id, ])
+pair_dists  <- sqrt((orig_coords[, 1] - dest_coords[, 1])^2 + (orig_coords[, 2] - dest_coords[, 2])^2)
+
+top_candidates <- snap_pairs |>
+  mutate(gap_length = pair_dists) |>
+  filter(gap_length >= 3.0) |>
+  group_by(ep_idx) |>
+  slice_min(order_by = gap_length, n = 3, with_ties = FALSE) |>
+  ungroup()
+
+cand_lines <- st_nearest_points(
+  sw_nodes[top_candidates$orig_node_id, ],
+  sw_nodes[top_candidates$dest_node_id, ],
+  pairwise = TRUE
+)
+
+candidates_sf <- st_sf(
+  ep_idx = top_candidates$ep_idx,
+  gap_length = top_candidates$gap_length,
+  geometry = cand_lines,
+  crs = 26916
+) |>
+  mutate(cross_id = row_number())
+
+dead_end_crosswalks <- st_join(candidates_sf, osm_roads, join = st_intersects) |>
+  mutate(
+    allowed_dist = case_when(
+      highway %in% c("motorway", "trunk", "motorway_link", "trunk_link") ~ 0,  
+      highway %in% c("primary", "secondary", "primary_link", "secondary_link") ~ 30, 
+      highway %in% c("tertiary", "residential", "unclassified", "living_street") ~ 22, 
+      TRUE ~ 15 
+    )
+  ) |>
+  group_by(cross_id, ep_idx, gap_length, geometry) |>
+  summarize(strict_limit = min(allowed_dist), .groups = "drop") |>
+  filter(gap_length <= strict_limit) |>
+  group_by(ep_idx) |>
+  slice_min(order_by = gap_length, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(geometry) |>
+  unique() |>
+  mutate(type = "dead_end_snap")
+
+# ==========================================
+# 4. STAGE 2: FAST NODE-BASED INTERSECTION HULLS
+# ==========================================
+osm_net <- as_sfnetwork(osm_roads, directed = FALSE) |>
+  convert(to_spatial_subdivision, .clean = TRUE)
+
+osm_intersections <- osm_net |>
+  activate("nodes") |>
+  mutate(deg = centrality_degree()) |>
+  filter(deg > 2) |> 
+  st_as_sf()
+
+int_sized <- st_join(osm_intersections, osm_roads, join = st_intersects) |>
+  mutate(
+    int_radius = case_when(
+      highway %in% c("motorway", "trunk", "motorway_link", "trunk_link") ~ 0,
+      highway %in% c("primary", "secondary", "primary_link", "secondary_link") ~ 28,
+      highway %in% c("tertiary", "tertiary_link") ~ 20,
+      highway %in% c("residential", "unclassified", "living_street") ~ 15,
+      TRUE ~ 15
+    )
+  ) |>
+  filter(int_radius > 0) |> 
+  group_by(geometry) |>
+  summarize(int_radius = max(int_radius), .groups = "drop")
+
+int_buffers <- st_buffer(int_sized, dist = int_sized$int_radius, nQuadSegs = 4) |>
+  st_union() |>
+  st_cast("POLYGON") |>
+  st_sf(geometry = _) |>
+  mutate(int_id = row_number())
+
+nodes_in_int <- st_join(sw_nodes |> select(node_id), int_buffers, join = st_intersects) |>
+  filter(!is.na(int_id))
+
+hulls <- nodes_in_int |>
+  group_by(int_id) |>
+  filter(n() >= 2) |>
+  summarize(geometry = st_combine(geometry), .groups = "drop") |>
+  st_convex_hull()
+
+hull_polys <- hulls |> 
+  filter(st_geometry_type(geometry) %in% c("POLYGON", "MULTIPOLYGON")) |>
+  st_boundary() |>
+  st_cast("LINESTRING", warn = FALSE)
+
+hull_lines <- hulls |> 
+  filter(st_geometry_type(geometry) %in% c("LINESTRING", "MULTILINESTRING")) |>
+  st_cast("LINESTRING", warn = FALSE)
+
+crosswalk_rings <- bind_rows(hull_polys, hull_lines) |>
+  select(geometry) |>
+  mutate(type = "intersection_ring")
+
+# ==========================================
+# 5. BUILD ROUTABLE NETWORK & WALKING WEIGHTS
+# ==========================================
+all_edges <- bind_rows(
+  net_edges |> select(type, geometry),
+  dead_end_crosswalks,
+  crosswalk_rings
+)
+
+final_net <- as_sfnetwork(all_edges, directed = FALSE, edges_as_lines = TRUE) |>
+  convert(to_spatial_subdivision, .clean = TRUE) |>
+  activate("edges") |>
+  mutate(
+    edge_len_m = as.numeric(edge_length()),
+    walking_time_min_typical = (edge_len_m / 1000) / 4.8 * 60
+  )
+
+# ==========================================
+# 6. EXPORT READY-TO-USE FILES
+# ==========================================
+dir.create("outputs", showWarnings = FALSE)
+saveRDS(final_net, "outputs/atlanta_integrated_network_routable.rds")
+
+st_write(
+  all_edges, 
+  "outputs/atlanta_integrated_network_routable_edges.geojson", 
+  delete_dsn = TRUE,
+  quiet = TRUE
+)
+```
+
+```{r}
+# ==========================================
+# 7. CONNECTIVITY & COMPONENT CHECK
+# ==========================================
+comp_info <- igraph::components(final_net)
+cat("Total connected components:", comp_info$no, "\n")
+cat("Largest component node count:", max(comp_info$csize), "of", sum(comp_info$csize), 
+    sprintf("(%.1f%%)\n", 100 * max(comp_info$csize) / sum(comp_info$csize)))
+
+# Verify Beltline component integration (compute group_components on nodes, pull onto edges via .N())
+beltline_comp_check <- final_net |>
+  activate("nodes") |>
+  mutate(comp_id = group_components()) |>
+  activate("edges") |>
+  mutate(comp_id = .N()$comp_id[from]) |>
+  as_tibble() |>
+  filter(type %in% c("beltline", "beltline_connector")) |>
+  count(type, comp_id, sort = TRUE)
+
+print(beltline_comp_check)
+```
+
+```{r}
+# ==========================================
+# 8. HIGH-RES STATIC NETWORK MAPS (PNG)
+# ==========================================
+final_edges_sf <- final_net |>
+  activate("edges") |>
+  st_as_sf() |>
+  mutate(type = ifelse(is.na(type), "sidewalk", type))
+
+# A. Full City-Wide Network Map by Infrastructure Type
+city_map <- ggplot() +
+  geom_sf(data = final_edges_sf |> filter(type == "sidewalk"), color = "gray35", linewidth = 0.15) +
+  geom_sf(data = final_edges_sf |> filter(type == "dead_end_snap"), color = "#3288BD", linewidth = 0.45) +
+  geom_sf(data = final_edges_sf |> filter(type == "intersection_ring"), color = "#E4572E", linewidth = 0.45) +
+  geom_sf(data = final_edges_sf |> filter(type %in% c("beltline", "beltline_connector")), color = "#FF00FF", linewidth = 0.65) +
+  theme_void() +
+  theme(
+    plot.background = element_rect(fill = "#0f0f0f", color = NA),
+    panel.background = element_rect(fill = "#0f0f0f", color = NA),
+    plot.title = element_text(color = "white", face = "bold", size = 16, margin = margin(b = 4)),
+    plot.subtitle = element_text(color = "gray75", size = 11, margin = margin(b = 10)),
+    plot.margin = margin(15, 15, 15, 15)
+  ) +
+  labs(
+    title = "Atlanta Routable Sidewalk & Beltline Network",
+    subtitle = "Sidewalks (Gray) | Dead-End Snaps (Blue) | Intersection Hulls (Orange) | Beltline (Magenta)"
+  )
+
+ggsave(
+  filename = "outputs/atlanta_full_network_check.png",
+  plot = city_map,
+  device = agg_png,
+  bg = "#0f0f0f",
+  width = 16,
+  height = 16,
+  dpi = 400
+)
+
+# B. Zoomed-In 1km Neighborhood Intersection Detail Check
+center_pt <- st_centroid(st_union(st_as_sfc(st_bbox(net_edges))))
+zoom_bbox <- st_bbox(st_buffer(center_pt, dist = 500))
+
+detail_map <- ggplot() +
+  geom_sf(data = int_buffers, fill = "#984EA3", alpha = 0.15, color = "#984EA3", linewidth = 0.25) +
+  geom_sf(data = final_edges_sf |> filter(type == "sidewalk"), color = "gray75", linewidth = 0.6) +
+  geom_sf(data = final_edges_sf |> filter(type == "dead_end_snap"), color = "#3288BD", linewidth = 1.0) +
+  geom_sf(data = final_edges_sf |> filter(type == "intersection_ring"), color = "#E4572E", linewidth = 1.0) +
+  geom_sf(data = final_edges_sf |> filter(type %in% c("beltline", "beltline_connector")), color = "#FF00FF", linewidth = 1.2) +
+  coord_sf(
+    xlim = c(zoom_bbox["xmin"], zoom_bbox["xmax"]),
+    ylim = c(zoom_bbox["ymin"], zoom_bbox["ymax"]),
+    expand = FALSE
+  ) +
+  theme_void() +
+  theme(
+    plot.background = element_rect(fill = "#0f0f0f", color = NA),
+    panel.background = element_rect(fill = "#0f0f0f", color = NA),
+    plot.title = element_text(color = "white", face = "bold", size = 14, margin = margin(b = 4)),
+    plot.subtitle = element_text(color = "gray75", size = 10, margin = margin(b = 8)),
+    plot.margin = margin(12, 12, 12, 12)
+  ) +
+  labs(
+    title = "Intersection Topology Detail (1km Zoom)",
+    subtitle = "Sidewalks (Gray) | Dead-End Snaps (Blue) | Intersection Hulls (Orange) | Beltline (Magenta)"
+  )
+
+ggsave(
+  filename = "outputs/atlanta_intersection_detail.png",
+  plot = detail_map,
+  device = agg_png,
+  bg = "#0f0f0f",
+  width = 10,
+  height = 10,
+  dpi = 300
+)
+
+detail_map
+```
+
+```{r}
+# ==========================================
+# 9. INTERACTIVE FULL NETWORK CHECK (CANVAS LEAFLET)
+# ==========================================
+all_network_edges_wgs84 <- final_edges_sf |>
+  st_simplify(dTolerance = 1, preserveTopology = TRUE) |>
+  st_transform(4326)
+
+edges_sw        <- all_network_edges_wgs84 |> filter(type == "sidewalk")
+edges_beltline  <- all_network_edges_wgs84 |> filter(type %in% c("beltline", "beltline_connector"))
+edges_snaps     <- all_network_edges_wgs84 |> filter(type == "dead_end_snap")
+edges_rings     <- all_network_edges_wgs84 |> filter(type == "intersection_ring")
+
+leaflet(options = leafletOptions(preferCanvas = TRUE)) |>
+  addProviderTiles(providers$CartoDB.DarkMatter) |>
+  addPolylines(data = edges_sw, color = "#9E9E9E", weight = 1.2, opacity = 0.7, group = "Sidewalks") |>
+  addPolylines(data = edges_beltline, color = "#FF00FF", weight = 3, opacity = 0.95, group = "Beltline & Connectors") |>
+  addPolylines(data = edges_snaps, color = "#00BFC4", weight = 2.2, opacity = 0.9, group = "Dead-End Snaps") |>
+  addPolylines(data = edges_rings, color = "#E4572E", weight = 2.2, opacity = 0.9, group = "Intersection Crosswalks") |>
+  addLayersControl(
+    overlayGroups = c("Sidewalks", "Beltline & Connectors", "Dead-End Snaps", "Intersection Crosswalks"),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors = c("#9E9E9E", "#FF00FF", "#00BFC4", "#E4572E"),
+    labels = c("Sidewalk Inventory", "Atlanta Beltline & Connectors", "Dead-End Gap Snaps", "Intersection Crosswalk Rings"),
+    title = "Full Pedestrian Network Check",
+    opacity = 0.9
+  )
+```
+
+```{r}
+
+```
+
+
