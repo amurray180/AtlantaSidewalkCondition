@@ -11,3 +11,5 @@ downloaded_image_genpop/
 geofabrik_ga/
 outputs/
 .DS_Store
+
+.Rhistory
